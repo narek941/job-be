@@ -6,9 +6,15 @@ recruiter answered: flip the job to `replied`, record a `reply_received`
 event, classify the reply with the LLM (interview / offer / rejection),
 and ping the user in Telegram.
 
-Requires the `gmail.readonly` grant. Users who connected before that
-scope was added are skipped quietly (403 from Google) until they re-run
-/connect_gmail — surfaced once via a Telegram nudge.
+Inbox polling requires the `gmail.readonly` grant, which JobFox no
+longer requests (it is a restricted scope; Gmail access is send-only
+now). Users who granted it earlier keep automatic detection; everyone
+else is skipped quietly (403 from Google).
+
+For everyone, `send_reply_prompts` asks in Telegram a few days after each
+application: "Did <company> reply?" with Interview / Rejected / Offer /
+No reply yet buttons. Free, no inbox access, and the answers feed the
+same funnel.
 
 Triggered by POST /cron/replies (hourly, same shared secret as /cron) and
 opportunistically at the end of each daily pipeline run.
@@ -177,9 +183,9 @@ def poll_user(user: db.User) -> dict[str, int]:
             )
         except HttpError as e:
             if e.resp.status == 403:
-                # Granted before gmail.readonly existed — nudge once and stop.
+                # Send-only grant (the default now): no inbox access. The
+                # Telegram reply prompt covers this user instead.
                 counts["skipped_no_scope"] = 1
-                _nudge_rescope(user)
                 break
             log.warning("reply poll: search failed apply=%d: %s", ap["apply_id"], e)
             continue
@@ -245,22 +251,60 @@ def _record_reply(user: db.User, ap: dict[str, Any], msg_id: str, text: str) -> 
         log.exception("reply notification failed user=%d", user["id"])
 
 
-_RESCOPE_NUDGED: set[int] = set()  # once per process — avoids hourly spam
+# ---------------------------------------------------------------------------
+# Telegram "did they reply?" prompt (no inbox access needed)
+# ---------------------------------------------------------------------------
+
+REPLY_PROMPT_AFTER_DAYS = 5
 
 
-def _nudge_rescope(user: db.User) -> None:
-    if user["id"] in _RESCOPE_NUDGED:
-        return
-    _RESCOPE_NUDGED.add(user["id"])
-    try:
-        telegram_api.send_message(
-            user["tg_chat_id"],
-            "📬 JobFox can now detect recruiter replies automatically and "
-            "update your funnel. Re-run /connect\\_gmail once to enable it.",
-            parse_mode="Markdown",
-        )
-    except Exception:
-        log.exception("rescope nudge failed user=%d", user["id"])
+def _prompt_text(ap: dict[str, Any]) -> str:
+    company = (ap.get("company") or "").strip() or "the employer"
+    title = (ap.get("title") or "").strip() or "your application"
+    for ch in ("_", "*", "`", "["):
+        company = company.replace(ch, "\\" + ch)
+        title = title.replace(ch, "\\" + ch)
+    return (
+        f"📬 *Did {company} reply?*\n"
+        f"💼 {title}\n\n"
+        "Tap what happened so your funnel stays accurate."
+    )
+
+
+def _prompt_keyboard(job_id: int, url: str | None) -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = [
+        [
+            {"text": "🎤 Interview", "callback_data": f"interview:{job_id}"},
+            {"text": "❌ Rejected", "callback_data": f"rejected:{job_id}"},
+            {"text": "🎉 Offer", "callback_data": f"offer:{job_id}"},
+        ],
+        [{"text": "🙊 No reply yet", "callback_data": f"noreply:{job_id}"}],
+    ]
+    if url:
+        rows.append([{"text": "🔗 Open", "url": url}])
+    return {"inline_keyboard": rows}
+
+
+def send_reply_prompts(*, min_age_days: int = REPLY_PROMPT_AFTER_DAYS) -> int:
+    """Ask once per application, `min_age_days` after sending. Returns the
+    number of prompts sent. Safe to call hourly: each apply is marked."""
+    sent = 0
+    for ap in db.list_applies_to_prompt(min_age_days=min_age_days):
+        # Mark first: a Telegram failure must not turn into hourly retries.
+        db.mark_apply_prompted(ap["apply_id"])
+        try:
+            telegram_api.send_message(
+                ap["tg_chat_id"],
+                _prompt_text(ap),
+                reply_markup=_prompt_keyboard(ap["job_id"], ap.get("url")),
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+            sent += 1
+        except Exception:
+            log.exception("reply prompt failed apply=%d", ap["apply_id"])
+    log.info("reply prompts: %d sent", sent)
+    return sent
 
 
 def run_all() -> dict[str, int]:

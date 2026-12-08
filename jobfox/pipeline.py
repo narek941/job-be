@@ -12,7 +12,7 @@ from typing import Iterator
 
 from jobfox import apply as apply_mod
 from jobfox import db, discovery, match
-from jobfox.bot import notify_match, send_deep_link_card  # forward decl: bot.py exports these
+from jobfox.bot import notify_auto_applied, notify_match, send_deep_link_card  # forward decl: bot.py exports these
 
 log = logging.getLogger(__name__)
 
@@ -203,12 +203,17 @@ def run_for_user(user: db.User) -> UserPipelineResult:
         if should_auto:
             try:
                 apply_result = apply_mod.apply_to_job(user, job)
-                if apply_result.outcome in ("sent", "gmail_draft"):
+                if apply_result.outcome in ("sent", "gmail_sent", "gmail_draft"):
                     result.auto_applied += 1
                     db.log_run(user["id"], "auto_apply", "ok", f"job={job['id']}")
+                    # It really left the user's mailbox: always tell them.
+                    try:
+                        notify_auto_applied(user, job, apply_result)
+                    except Exception as e:
+                        result.errors.append(f"auto-applied notice job={job['id']}: {e}")
                 else:
-                    # Transport degraded to deep_link (e.g. Gmail draft
-                    # creation failed) — nothing was actually sent. Don't
+                    # Transport degraded to deep_link (Gmail send failed or
+                    # the daily send cap was hit) — nothing was actually sent. Don't
                     # count it as a success, don't leave the job stuck on
                     # status='applied' with no recourse, and hand the user
                     # the same deep-link card a manual Apply tap would have

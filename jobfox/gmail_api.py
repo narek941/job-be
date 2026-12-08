@@ -1,19 +1,20 @@
-"""Gmail Drafts API integration.
+"""Gmail send integration (send-only).
 
 Per-user OAuth (refresh-token long-lived; access tokens minted on demand)
-+ a single `create_draft` call that drops a real Gmail draft — To, Subject,
-Body, and the CV PDF attached — into the candidate's own Drafts folder.
++ a single `send_message` call that sends the application — To, Subject,
+Body, and the CV PDF attached — from the candidate's own Gmail.
 
-Why drafts (not direct send):
-  * One-click review-then-send in the user's own Gmail UI on any device.
-  * The candidate's natural From: + signature + tracking — no
-    `bot@example.com` lookalike to land in Spam.
-  * Zero "did the email actually leave?" anxiety on our side; if Google
-    accepts the draft, it exists in the user's account.
+Why send from the user's Gmail:
+  * The candidate's natural From: address — no `bot@example.com`
+    lookalike to land in Spam, and replies go straight to them.
+  * Scope is `gmail.send` only: a *sensitive* scope that passes Google's
+    free review. Reading mail or creating drafts would need *restricted*
+    scopes and a paid security assessment every year.
 
-Scope is `gmail.compose` only — we can't read mail, only create drafts
-and send them. Refresh tokens persist across our restarts; access tokens
-are minted per call inside the Google client and never stored.
+The user reviews the application in JobFox (Apply button) before it goes
+out, or opts into auto-apply, which is capped per day in apply.py.
+Refresh tokens persist across our restarts; access tokens are minted per
+call inside the Google client and never stored.
 
 OAuth state-token scheme (anti-CSRF):
   `{chat_id}.{unix_ts}.{hex_hmac}` signed with pipeline_secret. Anyone
@@ -40,24 +41,28 @@ from jobfox import branding
 from jobfox.config import settings
 
 # google-auth + googleapiclient are imported lazily inside _credentials /
-# create_draft so the module loads even on a fresh checkout where the
+# send_message so the module loads even on a fresh checkout where the
 # Google deps haven't been pip-installed yet (e.g. unit tests that don't
-# touch the draft path). Only callers of create_draft / exchange_code
+# touch the send path). Only callers of send_message / exchange_code
 # actually need them.
 
 log = logging.getLogger(__name__)
 
 
-# `gmail.compose` is the narrowest scope that lets us create drafts AND
-# send them. `gmail.readonly` powers reply tracking (detecting recruiter
-# answers to applications) — requested together so users consent once and
-# Google reviews once. `userinfo.email` is so we can show the user which
-# Gmail account they connected (and pick the right `/u/<n>/` URL).
-# Users who granted before readonly was added simply don't get reply
-# tracking until they /connect_gmail again — the poller skips them.
+# `gmail.send` only. It is a *sensitive* scope (free Google review), while
+# gmail.compose, gmail.readonly and gmail.metadata are all *restricted*
+# (they need a paid CASA security assessment every year). Send-only means
+# JobFox can send the applications the user approves and nothing else: it
+# can't read the inbox or create drafts. Review happens in JobFox (the
+# Apply button in Telegram or on the web) instead of in Gmail drafts.
+# Reply tracking without inbox access uses a Telegram "did they reply?"
+# prompt (reply_tracking.send_reply_prompts).
+#
+# Refresh tokens granted earlier with gmail.compose keep working: compose
+# also allows users.messages.send. `userinfo.email` shows the user which
+# account they connected.
 SCOPES = [
-    "https://www.googleapis.com/auth/gmail.compose",
-    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/userinfo.email",
     "openid",
 ]
@@ -75,7 +80,11 @@ class GmailNotConnected(RuntimeError):
 
 
 class GmailDraftError(RuntimeError):
-    """Wraps any Google API failure during draft creation."""
+    """Wraps any Google API failure while sending (name kept from the
+    drafts era so existing `except` clauses keep working)."""
+
+
+GmailSendError = GmailDraftError
 
 
 class GmailReauthRequired(GmailDraftError):
@@ -244,7 +253,7 @@ def exchange_code(code: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Draft creation
+# Sending
 # ---------------------------------------------------------------------------
 
 def _credentials(refresh_token: str):  # type: ignore[no-untyped-def]
@@ -258,8 +267,8 @@ def _credentials(refresh_token: str):  # type: ignore[no-untyped-def]
     # current SCOPES list isn't a subset of what the refresh token was
     # originally granted (e.g. user connected before we added `openid`).
     # Without it, refresh succeeds against whatever was granted; we only
-    # use `gmail.compose` from that grant, which is the narrowest scope we ask
-    # for, so a smaller granted set still works.
+    # call users.messages.send, which both gmail.send and the older
+    # gmail.compose grants allow.
     creds = Credentials(
         token=None,
         refresh_token=refresh_token,
@@ -285,9 +294,10 @@ def _build_mime(
     body: str,
     cv_pdf: bytes | None,
     cv_filename: str | None,
+    reply_to: str | None = None,
 ) -> bytes:
     """Assemble an RFC 2822 MIME message with the CV attached. Returns the
-    raw bytes ready to be base64url-encoded for `users.drafts.create`.
+    raw bytes ready to be base64url-encoded for `users.messages.send`.
 
     `EmailMessage.add_attachment` handles the multipart wrap, Content-Type,
     Content-Disposition, base64 encoding, and Content-Transfer-Encoding —
@@ -297,6 +307,8 @@ def _build_mime(
         msg["To"] = to
     msg["From"] = from_addr
     msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
     msg.set_content(body)
 
     if cv_pdf:
@@ -310,32 +322,36 @@ def _build_mime(
     return msg.as_bytes()
 
 
-def create_draft(
+def send_message(
     *,
     refresh_token: str,
     from_addr: str,
-    to: str | None,
+    to: str,
     subject: str,
     body: str,
     cv_pdf: bytes | None,
     cv_filename: str | None,
+    reply_to: str | None = None,
 ) -> str:
-    """Create a draft in the user's Gmail and return the draft id.
+    """Send one application from the user's own Gmail and return the Gmail
+    message id. Needs only the gmail.send scope.
 
-    `to` may be None — Gmail accepts a draft without a To: header so the
-    user can fill it in before sending (this matches our deep_link path
-    where no recruiter email is known)."""
+    Callers own the decision to send: the user tapped Apply, or opted into
+    auto-apply above their score threshold (with a daily cap in apply.py)."""
     if not refresh_token:
         raise GmailNotConnected("missing refresh_token")
+    if not to:
+        raise GmailSendError("no recipient")
 
     creds = _credentials(refresh_token)
     raw = _build_mime(
-        to=to or "",
+        to=to,
         from_addr=from_addr,
         subject=subject,
         body=body,
         cv_pdf=cv_pdf,
         cv_filename=cv_filename,
+        reply_to=reply_to,
     )
     encoded = base64.urlsafe_b64encode(raw).decode()
 
@@ -343,20 +359,22 @@ def create_draft(
         from googleapiclient.discovery import build
 
         service = build("gmail", "v1", credentials=creds, cache_discovery=False)
-        draft = (
+        sent = (
             service.users()
-            .drafts()
-            .create(userId="me", body={"message": {"raw": encoded}})
+            .messages()
+            .send(userId="me", body={"raw": encoded})
             .execute()
         )
     except Exception as e:  # HttpError, transport, auth refresh, etc.
-        raise GmailDraftError(f"Gmail draft failed: {e}") from e
+        if "insufficient" in str(e).lower() and "scope" in str(e).lower():
+            raise GmailReauthRequired(f"Gmail grant lacks the send scope: {e}") from e
+        raise GmailSendError(f"Gmail send failed: {e}") from e
 
-    draft_id = str(draft.get("id") or "")
-    if not draft_id:
-        raise GmailDraftError(f"Gmail returned no draft id: {draft!r}")
-    log.info("Gmail draft created: id=%s to=%s subject=%r", draft_id, to, subject)
-    return draft_id
+    msg_id = str(sent.get("id") or "")
+    if not msg_id:
+        raise GmailSendError(f"Gmail returned no message id: {sent!r}")
+    log.info("Gmail message sent: id=%s to=%s subject=%r", msg_id, to, subject)
+    return msg_id
 
 
 def _mail_account_path(gmail_address: str | None) -> str:

@@ -74,6 +74,7 @@ def _stub_candidate(monkeypatch, job: dict):
     notify_calls: list[dict] = []
     card_calls: list[dict] = []
     monkeypatch.setattr(pipeline, "notify_match", lambda user, j: notify_calls.append(j))
+    monkeypatch.setattr(pipeline, "notify_auto_applied", lambda user, j, r: notify_calls.append({"auto": j}))
     monkeypatch.setattr(
         pipeline, "send_deep_link_card",
         lambda user, j, result, *, chat_id: card_calls.append(
@@ -91,8 +92,8 @@ def test_auto_apply_success_counts_auto_applied(monkeypatch, update_job_calls):
     monkeypatch.setattr(
         apply_mod, "apply_to_job",
         lambda u, j: apply_mod.ApplyResult(
-            outcome="gmail_draft", apply_id=1, to_email=j["recruiter_email"],
-            subject="s", body="b", gmail_draft_id="d1", gmail_address="me@gmail.com",
+            outcome="gmail_sent", apply_id=1, to_email=j["recruiter_email"],
+            subject="s", body="b", gmail_address="me@gmail.com",
         ),
     )
 
@@ -100,7 +101,8 @@ def test_auto_apply_success_counts_auto_applied(monkeypatch, update_job_calls):
 
     assert result.auto_applied == 1
     assert result.auto_failed == 0
-    assert notify_calls == []
+    # The user is told an application really left their mailbox.
+    assert notify_calls == [{"auto": job}]
     assert card_calls == []
 
 

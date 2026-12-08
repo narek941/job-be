@@ -143,6 +143,45 @@ def extract_email(text: str | None) -> str | None:
     return best
 
 
+# "@handle" or t.me/handle in a post. Telegram usernames are 5-32 chars
+# of [A-Za-z0-9_], starting with a letter.
+_TG_HANDLE_RE = re.compile(
+    r"(?:(?<=\s)|(?<=^)|(?<=[(:,]))@([A-Za-z][A-Za-z0-9_]{4,31})\b"
+    r"|(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})\b(?![/?]\d)",
+    re.M,
+)
+_TG_CONTACT_CONTEXT = (
+    "cv", "resume", "apply", "send", "contact", "write", "dm", "message", "hr",
+    "ուղարկ", "դիմել", "ռեզյումե", "կապ", "գրել",
+    "резюме", "отправ", "присыла", "пиши", "напиш", "связ", "контакт",
+)
+# Handles that are never a recruiter: job channels we read, and Telegram's
+# own service accounts.
+_TG_NOT_RECRUITER = frozenset({"share", "joinchat", "addstickers", "proxy", "iv", "s"})
+
+
+def extract_telegram_handle(text: str | None, *, exclude: Iterable[str] = ()) -> str | None:
+    """The recruiter's Telegram username in a post ("send CV to @hr_acme"),
+    or None. Skips bots, the job channels we read, and the post's own
+    channel; prefers a handle with "send your CV"-style words nearby."""
+    if not text:
+        return None
+    skip = {e.lower().lstrip("@") for e in exclude if e}
+    skip |= {c.lower() for c in DEFAULT_TELEGRAM_CHANNELS} | _TG_NOT_RECRUITER
+    best: str | None = None
+    best_score = -1
+    for m in _TG_HANDLE_RE.finditer(text):
+        handle = m.group(1) or m.group(2)
+        low = handle.lower()
+        if low in skip or low.endswith("bot"):
+            continue
+        context = text[max(0, m.start() - 60): m.end() + 20].lower()
+        score = 1 if any(k in context for k in _TG_CONTACT_CONTEXT) else 0
+        if score > best_score:
+            best, best_score = handle, score
+    return best
+
+
 def email_from_mailto(node) -> str | None:
     """First valid address in a mailto: link inside a BeautifulSoup node.
 

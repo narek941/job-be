@@ -110,9 +110,9 @@ _OAUTH_OK_HTML = (
     + """
 <h2 class="ok">✅ Gmail connected</h2>
 <p>You're hooked up as <code>{email}</code>.</p>
-<p class="hint">Head back to Telegram. Future "Apply" taps will create a
-real Gmail draft (with your CV attached) in your account, ready to review
-and send.</p>"""
+<p class="hint">Head back to Telegram. From now on, tapping "Apply" on a
+job that lists an email sends your application from this Gmail, with your
+CV attached. JobFox can only send: it can't read your mail.</p>"""
 )
 
 _OAUTH_ERR_HTML = (
@@ -190,7 +190,8 @@ def oauth_google_callback(
         telegram_api.send_message(
             chat_id,
             f"✅ Gmail connected as {gmail_address}. "
-            "Future *Apply* taps will drop a draft in your Gmail with the CV attached.",
+            "Tapping *Apply* on a job with an email now sends it from your Gmail "
+            "with the CV attached. JobFox can only send, never read your mail.",
             parse_mode="Markdown",
         )
     except Exception:
@@ -267,6 +268,10 @@ def cron_replies(x_pipeline_secret: str | None = Header(default=None)) -> dict[s
             reply_tracking.run_all()
         except Exception:
             log.exception("reply poll failed")
+        try:
+            reply_tracking.send_reply_prompts()
+        except Exception:
+            log.exception("reply prompts failed")
 
     threading.Thread(target=_run, daemon=True).start()
     return {"status": "started"}
