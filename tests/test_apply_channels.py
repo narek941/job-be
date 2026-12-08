@@ -94,6 +94,8 @@ def _job(**kw) -> dict:
 def smtp_off(monkeypatch):
     class _S:
         smtp_configured = False
+        google_client_id = "id.apps.googleusercontent.com"
+        google_client_secret = "secret"
     monkeypatch.setattr(apply_mod, "settings", lambda: _S())
 
 
@@ -207,3 +209,20 @@ def test_send_reply_prompts_marks_and_asks(monkeypatch) -> None:
     datas = [b.get("callback_data") for row in sent[0]["reply_markup"]["inline_keyboard"] for b in row]
     assert {"interview:9", "rejected:9", "offer:9", "noreply:9"} <= set(datas)
     assert "noreply" in bot._CALLBACKS
+
+
+def test_missing_oauth_client_keeps_token_and_uses_assisted(monkeypatch) -> None:
+    class _S:
+        smtp_configured = False
+        google_client_id = ""
+        google_client_secret = ""
+    monkeypatch.setattr(apply_mod, "settings", lambda: _S())
+    fake = _FakeDb()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(apply_mod.gmail_api, "send_message", lambda **kw: pytest.fail("must not send"))
+
+    res = apply_mod.apply_to_job(_user(), _job())
+
+    assert res.outcome == "deep_link"
+    assert not res.needs_gmail_reauth
+    assert fake.user_updates == []  # token not wiped
