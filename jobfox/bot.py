@@ -17,6 +17,8 @@ Plus inline-button callbacks attached to each match notification:
   ✅ Apply · ⏭ Skip · 🔕 Mute · 🔗 Link
 and, once applied, manual outcome tracking:
   🎤 Interview · ❌ Rejected · 🎉 Offer
+A few days after an application, the bot asks "did they reply?" with the
+same buttons plus 🙊 No reply yet (reply_tracking.send_reply_prompts).
 """
 
 from __future__ import annotations
@@ -96,6 +98,7 @@ _SOURCE_LABELS: dict[str, str] = {
     "staff_am": "staff.am",
     "job_am": "job.am",
     "myjob_am": "myjob.am",
+    "ijob_am": "iJob.am",
     "linkedin": "LinkedIn",
     "telegram": "Telegram",
 }
@@ -169,6 +172,31 @@ def notify_match(user: db.User, job: db.Job) -> None:
         user["tg_chat_id"],
         _match_message(job),
         reply_markup=_match_keyboard(job),
+        parse_mode="Markdown",
+    )
+
+
+def _sent_note(result: apply_mod.ApplyResult) -> str:
+    via = " from your Gmail" if result.outcome == "gmail_sent" else ""
+    return (
+        f"\n\n✅ *Sent*{via} — to `{_md_escape(result.to_email or '')}`, CV attached."
+        "\n_Track the outcome with the buttons below._"
+    )
+
+
+def _sent_keyboard(job: db.Job) -> dict[str, Any]:
+    return {"inline_keyboard": [
+        _outcome_row(job["id"]),
+        [{"text": "🔗 Open", "url": job["url"]}],
+    ]}
+
+
+def notify_auto_applied(user: db.User, job: db.Job, result: apply_mod.ApplyResult) -> None:
+    """Tell the user an auto-apply really went out on their behalf."""
+    telegram_api.send_message(
+        user["tg_chat_id"],
+        "🤖 *Auto-applied*\n\n" + _match_message(job) + _sent_note(result),
+        reply_markup=_sent_keyboard(job),
         parse_mode="Markdown",
     )
 
@@ -584,8 +612,9 @@ def _cmd_connect_gmail(user: db.User, _rest: str) -> None:
         (f"Currently connected as `{current}`. Re-authorizing will replace it.\n\n"
          if current else "")
         + "🔐 *Connect Gmail* — tap the button below (link valid 10 min).\n\n"
-        "After you grant access I'll create real Gmail drafts on Apply — "
-        "To/Subject/Body + your CV attached — ready to review and send."
+        "After you grant access, tapping Apply on a job that lists an email "
+        "sends your application from your Gmail with the CV attached. "
+        "JobFox asks only for permission to send: it can't read your mail."
     )
     telegram_api.send_message(
         user["tg_chat_id"],
@@ -865,46 +894,12 @@ def _cb_apply(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
         )
         return
     analytics.track(user["id"], "apply", {"outcome": result.outcome, "source": job["source"]})
-    if result.outcome == "sent":
-        telegram_api.answer_callback(cb.callback_id, "Email sent.")
+    if result.outcome in ("sent", "gmail_sent"):
+        telegram_api.answer_callback(cb.callback_id, "Application sent.")
         telegram_api.edit_message_text(
             cb.chat_id, cb.message_id,
-            _match_message(job) + f"\n\n✅ *Sent* — to `{_md_escape(result.to_email or '')}`"
-            "\n_Track the outcome with the buttons below._",
-            reply_markup={"inline_keyboard": [
-                _outcome_row(job["id"]),
-                [{"text": "🔗 Open", "url": job["url"]}],
-            ]},
-            parse_mode="Markdown",
-        )
-        return
-
-    if result.outcome == "gmail_draft":
-        # Real draft now sits in the user's Gmail account with the CV
-        # attached. They review + send from Gmail; we deep-link them
-        # straight there with `/u/<email>/` so multi-account folks land
-        # in the right inbox.
-        drafts_url = gmail_api.gmail_link_url(
-            kind="drafts",
-            gmail_address=result.gmail_address,
-            draft_id=result.gmail_draft_id,
-        )
-        recipient_note = (
-            f"to `{_md_escape(result.to_email)}`"
-            if result.to_email
-            else "(add the recruiter email before sending)"
-        )
-        telegram_api.answer_callback(cb.callback_id, "Draft created.")
-        telegram_api.edit_message_text(
-            cb.chat_id, cb.message_id,
-            _match_message(job)
-            + f"\n\n📝 *Draft in Gmail* — {recipient_note}. CV attached. "
-              "Open Gmail to review and send.",
-            reply_markup={"inline_keyboard": [
-                [{"text": "📬 Open Gmail drafts", "url": drafts_url}],
-                _outcome_row(job["id"]),
-                [{"text": "🔗 Open listing", "url": job["url"]}],
-            ]},
+            _match_message(job) + _sent_note(result),
+            reply_markup=_sent_keyboard(job),
             parse_mode="Markdown",
         )
         return
@@ -918,6 +913,33 @@ def _cb_apply(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
         user, job, result,
         chat_id=cb.chat_id, edit_message_id=cb.message_id, callback_id=cb.callback_id,
     )
+
+
+# t.me deep links accept a pre-filled message (?text=). Keep it short: the
+# whole URL must fit in an inline button, and recruiters read chats on
+# phones. The full cover letter stays in the email-style draft.
+_TG_TEXT_MAX = 700
+
+
+def telegram_message_text(result: apply_mod.ApplyResult) -> str:
+    """Short chat message for a Telegram apply: subject line + the first
+    paragraph of the cover letter body."""
+    body = result.body.strip()
+    paras = [p.strip() for p in body.split("\n\n") if p.strip()]
+    # paras[0] is the salutation, paras[1] the first cover-letter paragraph.
+    greeting = paras[0] if paras else "Hi,"
+    first = paras[1] if len(paras) > 1 else ""
+    subject = result.subject.replace("Application: ", "", 1)
+    text = f"{greeting}\n\nI'd like to apply for {subject}. {first}".strip()
+    if len(text) > _TG_TEXT_MAX:
+        text = text[: _TG_TEXT_MAX - 1].rsplit(" ", 1)[0] + "…"
+    return text + "\n\nMy CV is attached."
+
+
+def telegram_message_url(handle: str, result: apply_mod.ApplyResult) -> str:
+    from urllib.parse import quote
+
+    return f"https://t.me/{handle}?text={quote(telegram_message_text(result))}"
 
 
 def send_deep_link_card(
@@ -942,8 +964,15 @@ def send_deep_link_card(
         body=result.body,
     )
     missing_recipient = not result.to_email
-    apply_url = job.get("apply_url") if missing_recipient else None
-    if apply_url:
+    tg_handle = result.telegram_handle if missing_recipient else None
+    apply_url = job.get("apply_url") if missing_recipient and not tg_handle else None
+    if tg_handle:
+        note = (
+            f"💬 *Apply on Telegram* — the post asks for a message to "
+            f"@{_md_escape(tg_handle)}. Two taps: forward the CV below to "
+            "them, then tap *Message* and send the prepared text."
+        )
+    elif apply_url:
         note = (
             "🔗 *Direct apply link found* — no recruiter email on this "
             "post. Cover letter + CV below in case the destination wants "
@@ -959,25 +988,33 @@ def send_deep_link_card(
             "📝 *Draft ready.* Tap-hold the block below to copy, paste it "
             "into your email app, attach the CV sent next."
         )
+    if result.gmail_cap_reached:
+        note = (
+            f"⏸ *Daily Gmail limit reached* ({apply_mod.GMAIL_DAILY_SEND_CAP} sends "
+            "in 24h) — keeping your account safe from spam limits. Send this "
+            "one yourself:\n\n" + note
+        )
     if result.needs_gmail_reauth:
         note = (
             "🔌 *Gmail disconnected* — your token expired or scopes changed. "
-            "Run /connect\\_gmail to restore one-tap drafts.\n\n" + note
+            "Run /connect\\_gmail to restore one-tap sending.\n\n" + note
         )
     if callback_id:
         telegram_api.answer_callback(
             callback_id,
             "Reconnect Gmail" if result.needs_gmail_reauth
+            else "Message ready" if tg_handle
             else "Apply link ready" if apply_url
             else "Add recipient" if missing_recipient
             else "Draft ready",
         )
     card_text = _match_message(job) + "\n\n" + note
-    first_row = (
-        [{"text": "✅ Apply directly", "url": apply_url}]
-        if apply_url
-        else [{"text": "📧 Compose in Gmail", "url": compose_url}]
-    )
+    if tg_handle:
+        first_row = [{"text": f"💬 Message @{tg_handle}", "url": telegram_message_url(tg_handle, result)}]
+    elif apply_url:
+        first_row = [{"text": "✅ Apply directly", "url": apply_url}]
+    else:
+        first_row = [{"text": "📧 Compose in Gmail", "url": compose_url}]
     reply_markup = {"inline_keyboard": [
         first_row,
         _outcome_row(job["id"]),
@@ -993,10 +1030,12 @@ def send_deep_link_card(
             chat_id, card_text, reply_markup=reply_markup, parse_mode="Markdown",
         )
     # 1. Ready-to-paste draft (To / Subject / Body) in a single code block.
+    #    For Telegram, the prepared chat message instead of an email.
     try:
         telegram_api.send_message(
             chat_id,
-            _draft_template_text(result),
+            "```\n" + telegram_message_text(result) + "\n```" if tg_handle
+            else _draft_template_text(result),
             parse_mode="Markdown",
         )
     except Exception:
@@ -1008,7 +1047,10 @@ def send_deep_link_card(
                 chat_id,
                 filename=user["cv_pdf_filename"] or "cv.pdf",
                 content=bytes(user["cv_pdf"]),
-                caption="📎 Attach this to the draft above.",
+                caption=(
+                    f"📎 Forward this to @{tg_handle}." if tg_handle
+                    else "📎 Attach this to the draft above."
+                ),
             )
         except Exception:
             log.exception("send_document failed for user=%d job=%d", user["id"], job["id"])
@@ -1085,8 +1127,25 @@ def _cb_mute(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
     )
 
 
+def _cb_noreply(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
+    """Answer to the "did they reply?" prompt: nothing yet. The job stays
+    applied, so a later Interview/Offer/Rejected tap still works."""
+    analytics.track(user["id"], "reply_prompt_answer", {"answer": "no_reply"})
+    telegram_api.answer_callback(cb.callback_id, "Noted.")
+    telegram_api.edit_message_text(
+        cb.chat_id, cb.message_id,
+        _match_message(job) + "\n\n🙊 *No reply yet* — tap an outcome if that changes.",
+        reply_markup={"inline_keyboard": [
+            _outcome_row(job["id"]),
+            [{"text": "🔗 Open", "url": job["url"]}],
+        ]},
+        parse_mode="Markdown",
+    )
+
+
 _CALLBACKS = {
     "apply": _cb_apply,
+    "noreply": _cb_noreply,
     "skip": _cb_skip,
     "mute": _cb_mute,
     "interview": _cb_outcome,

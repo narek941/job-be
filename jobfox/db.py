@@ -46,7 +46,7 @@ EventType = Literal[
     "applied", "skipped", "muted", "reply_received",
     "interview", "offer", "rejected",
 ]
-JobSource = Literal["staff_am", "job_am", "myjob_am", "linkedin", "telegram"]
+JobSource = Literal["staff_am", "job_am", "myjob_am", "ijob_am", "linkedin", "telegram"]
 
 
 class User(TypedDict):
@@ -78,9 +78,9 @@ class User(TypedDict):
     stripe_customer_id: str | None
     reply_tracking: bool
     # Gmail OAuth — set after the user runs /connect_gmail and grants the
-    # `gmail.compose` scope. With these set, the apply flow creates a real
-    # Gmail draft (To/Subject/Body + CV attached) instead of asking the user
-    # to copy-paste. Both NULL = not connected.
+    # `gmail.send` scope (older grants have `gmail.compose`). With these set,
+    # Apply sends the application (CV attached) from the user's own Gmail
+    # when the posting names an email. Both NULL = not connected.
     gmail_refresh_token: str | None
     gmail_address: str | None
     created_at: datetime
@@ -388,6 +388,15 @@ _MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE jobs ADD COLUMN IF NOT EXISTS apply_url TEXT;
         """,
     ),
+    (
+        9,
+        # Send-only Gmail: replies are tracked by asking the user in
+        # Telegram ("did they reply?") instead of reading their inbox.
+        # `reply_prompted_at` makes sure each application is asked once.
+        """
+        ALTER TABLE applies ADD COLUMN IF NOT EXISTS reply_prompted_at TIMESTAMPTZ;
+        """,
+    ),
 ]
 
 
@@ -653,6 +662,49 @@ def list_applies_awaiting_reply(user_id: int, *, limit: int = 25) -> list[dict[s
         fetch="all",
     ) or []
     return [dict(r) for r in rows]
+
+
+def list_applies_to_prompt(*, min_age_days: int = 5, limit: int = 200) -> list[dict[str, Any]]:
+    """Sent applications old enough to ask "did they reply?" about: sent
+    (by any transport) at least `min_age_days` ago and at most 30 days ago,
+    no reply recorded, never prompted, and the job is still just applied."""
+    rows = query(
+        """
+        SELECT a.id AS apply_id, a.job_id, a.user_id, a.to_email, a.created_at,
+               j.title, j.company, j.url, u.tg_chat_id
+        FROM applies a
+        JOIN jobs j ON j.id = a.job_id
+        JOIN users u ON u.id = a.user_id
+        WHERE a.status IN ('sent', 'deep_link')
+          AND a.replied_at IS NULL
+          AND a.reply_prompted_at IS NULL
+          AND a.created_at <= NOW() - make_interval(days => %s)
+          AND a.created_at >= NOW() - INTERVAL '30 days'
+          AND j.status = 'applied'
+          AND NOT u.paused
+        ORDER BY a.created_at ASC
+        LIMIT %s
+        """,
+        (min_age_days, limit),
+        fetch="all",
+    ) or []
+    return [dict(r) for r in rows]
+
+
+def mark_apply_prompted(apply_id: int) -> None:
+    query("UPDATE applies SET reply_prompted_at = NOW() WHERE id = %s", (apply_id,))
+
+
+def sends_last_24h(user_id: int) -> int:
+    """Applications actually sent for this user in the last 24 hours (the
+    daily send cap protects their Gmail from spam limits)."""
+    row = query(
+        "SELECT COUNT(*) AS n FROM applies "
+        "WHERE user_id = %s AND status = 'sent' AND sent_at >= NOW() - INTERVAL '24 hours'",
+        (user_id,),
+        fetch="one",
+    )
+    return int(row["n"]) if row else 0
 
 
 def mark_apply_replied(apply_id: int, msg_id: str) -> None:

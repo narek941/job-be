@@ -5,19 +5,27 @@ Goal: remove the "This app isn't verified" screen and unlock more than
 as early as possible. **This is a manual step in Google Cloud Console —
 only the project owner can do it.**
 
-## Scopes to request (request BOTH now to avoid a second review)
+## Scopes to request (send-only, decided 2026-12-08)
 
 | Scope | Why we say we need it (use this wording) |
 |---|---|
-| `gmail.compose` | "Creates email drafts of job applications (cover letter + the user's CV attached) in the user's own Gmail account, which the user reviews and sends themselves." |
-| `gmail.readonly` | "Detects recruiter replies to applications the user sent, so the product can update the application's status (replied / interview / rejected) and notify the user. Read access is limited in practice to thread-matching against messages the product itself drafted." |
+| `gmail.send` | "Sends the job application the user approves (cover letter + the user's CV attached) from the user's own Gmail account. The user reviews each application in JobFox and taps Apply, or turns on auto-apply for high-scoring matches, capped per day. JobFox cannot read, search or delete the user's mail." |
 | `userinfo.email`, `openid` | Account identification — shows the user which Gmail they connected. |
 
-`gmail.readonly` is a **restricted** scope → expect the security
-assessment questionnaire; possibly a third-party assessment requirement
-at scale (CASA Tier 2). Budget for it; answer honestly that data is
-stored in Supabase Postgres, encrypted in transit, tokens never exposed
-client-side.
+`gmail.send` is a **sensitive** scope: free review, about 4 to 6 weeks,
+no CASA security assessment. We deliberately do **not** request
+`gmail.compose`, `gmail.readonly` or `gmail.metadata`: all three are
+**restricted** and need a paid CASA assessment every year (roughly
+$540 to $1,800 for Tier 2). Reply tracking uses a Telegram "did they
+reply?" prompt instead of reading the inbox.
+
+Existing users who granted `gmail.compose` earlier keep working (compose
+also permits sending). Ask them to reconnect once the app is verified so
+the stored grant shrinks to send-only.
+
+The demo video for the review should show: connecting Gmail, the
+consent screen with the send scope, tapping Apply on a job, and the sent
+message in the user's Sent folder.
 
 ## Prerequisites (all DONE as of 2026-06-12 — verify before submitting)
 
@@ -37,7 +45,7 @@ client-side.
 2. App name **JobFox**, support email, logo (use
    `jobfox/static/avatar.png`, 120×120 version), domains: add the prod
    domain; links to /terms and /privacy.
-3. **Scopes** tab → add the four scopes above with the justifications.
+3. **Scopes** tab → add the three scopes above with the justifications.
 4. **Demo video** (required for sensitive/restricted scopes): screen
    recording showing: login → connect Gmail consent → Apply tap → draft
    appearing in Gmail with CV attached → (for readonly) status flipping

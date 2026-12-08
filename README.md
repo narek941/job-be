@@ -4,8 +4,9 @@
 
 AI job hunter — in Telegram, on the web, and (soon) on mobile.
 Uploads a CV once, discovers jobs daily,
-scores fit, drafts grounded cover letters, and drops a real Gmail draft
-(with the CV attached) into the user's own Gmail on a single tap.
+scores fit, drafts grounded cover letters, and sends the application
+(with the CV attached) from the user's own Gmail on a single tap, or
+prepares a two-tap Telegram apply when the post names a recruiter handle.
 
 📖 **Start here:** [PRODUCT.md](./PRODUCT.md) — what it is, why it
 exists, how it works, where the code lives, deployment, roadmap, and

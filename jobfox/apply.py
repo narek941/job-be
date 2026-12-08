@@ -1,14 +1,17 @@
 """Apply to a job.
 
-Three transports, picked in priority order per call:
-  1. **Gmail Drafts API** (preferred) — user ran /connect_gmail, so we
-     drop a real draft into their account with the CV attached. They
-     review + send from their own Gmail.
+Routes, picked in priority order per call:
+  1. **Gmail send** (preferred) — the user ran /connect_gmail (scope
+     `gmail.send`) and the posting names an email. We send from their own
+     Gmail with the CV attached. This covers staff.am too: every staff.am
+     job carries an `<slug>@e.staff.am` relay address that forwards to the
+     employer. A daily cap protects the user's Gmail from spam limits.
   2. **SMTP** — legacy single-bot-address path. Fires the email
      immediately if GMAIL_ADDRESS/GMAIL_APP_PASSWORD are set.
-  3. **deep_link** — fallback when neither is configured or recipient
-     unknown. Bot hands the user a pre-filled Gmail compose URL + the
-     CV as a Telegram document.
+  3. **deep_link** — assisted apply. The bot hands the user everything
+     ready to send in a couple of taps: a recruiter's Telegram handle
+     (message + CV to forward), the board's own apply page, or a
+     pre-filled Gmail compose link, plus the CV as a Telegram document.
 
 Calling code should treat the `outcome` field as authoritative for what
 to tell the user.
@@ -24,12 +27,20 @@ from typing import Literal
 
 from jobfox import db, gmail_api
 from jobfox.config import settings
+from jobfox.discovery import extract_telegram_handle
 from jobfox.gmail_api import web_compose_url as gmail_compose_url
 
 log = logging.getLogger(__name__)
 
 
-ApplyOutcome = Literal["sent", "deep_link", "gmail_draft"]
+# "gmail_draft" is kept for old apply events / analytics; new applies never
+# produce it (drafts need the restricted gmail.compose scope).
+ApplyOutcome = Literal["sent", "gmail_sent", "deep_link", "gmail_draft"]
+
+# Sends from one user's Gmail per rolling 24 hours. New or quiet accounts
+# that suddenly mail many strangers trip Gmail's spam limits; past the cap
+# we fall back to assisted apply instead of risking the user's account.
+GMAIL_DAILY_SEND_CAP = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,13 +50,29 @@ class ApplyResult:
     to_email: str | None
     subject: str
     body: str
-    # Populated only when outcome == "gmail_draft" — used by the bot to
-    # link the user straight to the right Gmail account's Drafts folder.
+    # Legacy draft fields (outcome == "gmail_draft"); unused for new applies.
     gmail_draft_id: str | None = None
     gmail_address: str | None = None
     # Set when the user's Gmail refresh token was rejected and we fell back
     # to deep_link. Bot prompts the user to /connect_gmail.
     needs_gmail_reauth: bool = False
+    # Set when Gmail sending was skipped because of GMAIL_DAILY_SEND_CAP.
+    gmail_cap_reached: bool = False
+    # Recruiter's Telegram username when the posting has no email but asks
+    # for a message on Telegram ("send CV to @hr_acme"). Assisted apply only:
+    # the user sends it from their own account in two taps.
+    telegram_handle: str | None = None
+
+
+def telegram_handle_for(job: db.Job) -> str | None:
+    """Recruiter Telegram handle for a job without an email, or None."""
+    if job.get("recruiter_email"):
+        return None
+    channel = None
+    url = job.get("url") or ""
+    if "t.me/" in url:
+        channel = url.split("t.me/", 1)[1].split("/", 1)[0]
+    return extract_telegram_handle(job.get("description"), exclude=[channel] if channel else [])
 
 
 # ---------------------------------------------------------------------------
@@ -198,20 +225,19 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
     )
     to_email = job["recruiter_email"]
 
-    # Transport selection. Gmail draft beats SMTP because the draft lives
-    # in the user's own account (right From:, reviewable, fewer deliver-
-    # ability issues). SMTP only fires if a bot-shared inbox is configured
-    # AND we have a recipient. Everything else falls through to deep_link.
-    has_gmail_draft = bool(user.get("gmail_refresh_token"))
-    can_smtp_send = bool(to_email) and settings().smtp_configured and not has_gmail_draft
+    # Route selection. Gmail send beats SMTP because it comes from the
+    # user's own account (right From:, replies land with them). SMTP only
+    # fires if a bot-shared inbox is configured AND we have a recipient.
+    # Everything else is assisted apply (deep_link).
+    has_gmail = bool(user.get("gmail_refresh_token"))
+    cap_reached = False
+    if has_gmail and to_email:
+        cap_reached = db.sends_last_24h(user["id"]) >= GMAIL_DAILY_SEND_CAP
+    gmail_send = has_gmail and bool(to_email) and not cap_reached
+    can_smtp_send = bool(to_email) and settings().smtp_configured and not has_gmail
+    tg_handle = telegram_handle_for(job)
 
-    initial_status: str
-    if has_gmail_draft:
-        initial_status = "queued"
-    elif can_smtp_send:
-        initial_status = "queued"
-    else:
-        initial_status = "deep_link"
+    initial_status = "queued" if (gmail_send or can_smtp_send) else "deep_link"
 
     row = db.query(
         """
@@ -227,7 +253,7 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
             body,
             # Persist the CV bytes on the apply row whenever a transport
             # might use them — that's "anything but pure deep_link". Lets
-            # us re-create the draft later from the row alone if needed.
+            # us re-send later from the row alone if needed.
             user["cv_pdf"] if initial_status != "deep_link" else None,
             initial_status,
         ),
@@ -236,49 +262,52 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
     assert row is not None
     apply_id = int(row["id"])
 
-    # --- Path 1: Gmail Drafts API (preferred when connected) ----------------
-    if has_gmail_draft:
+    def _deep_link(*, reauth: bool = False) -> ApplyResult:
+        db.update_job(job["id"], status="applied", applied_at=db.utcnow())
+        db.add_event(job["id"], user["id"], "applied", {"outcome": "deep_link"})
+        return ApplyResult(
+            outcome="deep_link", apply_id=apply_id, to_email=to_email,
+            subject=subject, body=body,
+            needs_gmail_reauth=reauth, gmail_cap_reached=cap_reached,
+            telegram_handle=tg_handle,
+        )
+
+    # --- Path 1: send from the user's Gmail ---------------------------------
+    if gmail_send:
         try:
-            draft_id = gmail_api.create_draft(
+            gmail_api.send_message(
                 refresh_token=user["gmail_refresh_token"] or "",
                 from_addr=user.get("gmail_address") or user["email"] or "",
-                to=to_email,
+                to=to_email or "",
                 subject=subject,
                 body=body,
                 cv_pdf=user["cv_pdf"],
                 cv_filename=user["cv_pdf_filename"],
             )
         except gmail_api.GmailDraftError as e:
-            log.warning("Gmail draft failed for user=%d job=%d: %s",
+            log.warning("Gmail send failed for user=%d job=%d: %s",
                         user["id"], job["id"], e)
             needs_reauth = isinstance(e, gmail_api.GmailReauthRequired)
             if needs_reauth:
                 # Token is dead — wipe it so future applies skip the Gmail
                 # path entirely instead of round-tripping to Google each time.
                 db.update_user(user["id"], gmail_refresh_token=None)
-            # Fall back to the deep_link path so the dealer can still act —
+            # Fall back to assisted apply so the user can still act —
             # don't fail the whole apply because Gmail blipped.
             db.query(
                 "UPDATE applies SET status = 'deep_link', error = %s WHERE id = %s",
                 (str(e)[:1000], apply_id),
             )
-            db.update_job(job["id"], status="applied", applied_at=db.utcnow())
-            db.add_event(job["id"], user["id"], "applied", {"outcome": "deep_link"})
-            return ApplyResult(
-                outcome="deep_link", apply_id=apply_id, to_email=to_email,
-                subject=subject, body=body,
-                needs_gmail_reauth=needs_reauth,
-            )
+            return _deep_link(reauth=needs_reauth)
         db.query(
             "UPDATE applies SET status = 'sent', sent_at = NOW() WHERE id = %s",
             (apply_id,),
         )
         db.update_job(job["id"], status="applied", applied_at=db.utcnow())
-        db.add_event(job["id"], user["id"], "applied", {"outcome": "gmail_draft"})
+        db.add_event(job["id"], user["id"], "applied", {"outcome": "gmail_sent"})
         return ApplyResult(
-            outcome="gmail_draft", apply_id=apply_id, to_email=to_email,
+            outcome="gmail_sent", apply_id=apply_id, to_email=to_email,
             subject=subject, body=body,
-            gmail_draft_id=draft_id,
             gmail_address=user.get("gmail_address"),
         )
 
@@ -299,10 +328,7 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
                 "UPDATE applies SET status = 'deep_link' WHERE id = %s",
                 (apply_id,),
             )
-            db.update_job(job["id"], status="applied", applied_at=db.utcnow())
-            db.add_event(job["id"], user["id"], "applied", {"outcome": "deep_link"})
-            return ApplyResult(outcome="deep_link", apply_id=apply_id, to_email=None,
-                               subject=subject, body=body)
+            return _deep_link()
         except Exception as e:
             db.query(
                 "UPDATE applies SET status = 'failed', error = %s WHERE id = %s",
@@ -320,8 +346,5 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
         return ApplyResult(outcome="sent", apply_id=apply_id, to_email=to_email,
                            subject=subject, body=body)
 
-    # --- Path 3: deep_link (no transport configured / no recipient) ---------
-    db.update_job(job["id"], status="applied", applied_at=db.utcnow())
-    db.add_event(job["id"], user["id"], "applied", {"outcome": "deep_link"})
-    return ApplyResult(outcome="deep_link", apply_id=apply_id, to_email=to_email,
-                       subject=subject, body=body)
+    # --- Path 3: assisted apply (no transport / no recipient / cap) ---------
+    return _deep_link()

@@ -54,18 +54,22 @@ From the user's seat:
    experience, projects, summary).
 2. Configure **search axes** with simple commands:
    `/queries`, `/locations`, `/channels`, `/worldwide`.
-3. Run `/connect_gmail` once to grant `gmail.compose` scope. Now the
-   "Apply" button creates **real Gmail drafts** instead of asking the
-   user to copy-paste.
+3. Run `/connect_gmail` once to grant the `gmail.send` scope. Now the
+   "Apply" button sends the application from the user's own Gmail, CV
+   attached, whenever the posting names an email (staff.am always does,
+   through its `@e.staff.am` relay).
 4. Either wait for the daily pipeline (cron) or `/run` it now.
 5. For each match the bot pushes a card to Telegram with:
    - Title / company / location
    - Fit score 1–10 + one-sentence reason
    - The cover letter inline
    - Buttons: ✅ Apply · ⏭ Skip · 🔕 Mute · 🔗 Open
-6. Tap **Apply** → draft appears in their Gmail, ready to review and
-   send. Tap **Open Gmail drafts** → goes straight there, even if they
-   have multiple Google accounts signed in.
+6. Tap **Apply** → sent from their Gmail (capped at 20 a day). With no
+   email on the post, the bot prepares an assisted apply instead: a
+   Telegram message to the recruiter's @handle plus the CV to forward
+   (two taps), the board's apply page, or a Gmail compose link.
+7. Five days after each application the bot asks "Did <company>
+   reply?" with Interview / Rejected / Offer / No reply yet buttons.
 
 All state (CV, profile, jobs, applies, OAuth tokens) lives in Postgres
 per user, indexed by `tg_chat_id`.
@@ -187,7 +191,7 @@ jobfox/
 ├── match.py            Score, cover_letter, cv_tweaks; CV PDF→text extraction
 ├── llm.py              Gemini client (complete / complete_json); retry/backoff
 ├── apply.py            Three-tier apply transport: Gmail draft → SMTP → deep_link
-├── gmail_api.py        OAuth (signed state, code exchange) + Drafts API
+├── gmail_api.py        OAuth (signed state, code exchange) + send-only Gmail API
 └── pipeline.py         Daily orchestrator: discover → score → cover → notify
 ```
 
@@ -255,17 +259,19 @@ Three transports, picked in priority order per call. See `apply.py`.
 **The wedge feature.** We construct an RFC-2822 MIME message
 (`EmailMessage.add_attachment` handles the multipart wrap, base64
 encoding, and Content-Disposition for the CV PDF), base64url-encode the
-bytes, and POST it to `gmail.users.drafts.create`.
+bytes, and POST it to `gmail.users.messages.send`.
 
-Result: a real draft sits in the user's *own* Drafts folder with their
-real From, real signature, the CV attached, ready to review and send.
+Result: the application leaves from the user's *own* Gmail with their
+real From and the CV attached; replies land in their inbox.
 
-**Why drafts and not direct send:**
-- One-click review-then-send in the user's own Gmail UI.
-- No restricted-scope review needed (auto-send requires `gmail.send`
-  which is restricted; `gmail.compose` is sensitive but achievable).
-- Zero "did the email actually leave?" anxiety on our side. If the
-  draft exists in their Gmail, the job is done.
+**Why send-only (decided 2026-12-08):**
+- `gmail.send` is a *sensitive* scope: free Google review, no yearly
+  audit. `gmail.compose` (drafts), `gmail.readonly` and `gmail.metadata`
+  are *restricted* and need a paid CASA assessment every year.
+- Review happens in JobFox (the Apply tap), not in Gmail drafts.
+- Reply tracking without inbox access: a Telegram "did they reply?"
+  prompt. A per-application reply-to forwarding address is the next
+  option if prompts aren't answered.
 
 **OAuth flow** (see `gmail_api.py`):
 - `/connect_gmail` builds an authorization URL with a signed state
@@ -320,7 +326,7 @@ required unless noted.
 | `TELEGRAM_WEBHOOK_SECRET` | optional | Verify Telegram's `X-Telegram-Bot-Api-Secret-Token` header |
 | `PIPELINE_SECRET` | ✅ | Auth for `/cron` AND the HMAC key for OAuth state tokens |
 | `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | optional | Legacy SMTP transport |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional | Gmail OAuth (drafts) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional | Gmail OAuth (send-only) |
 | `APP_URL` | optional | Public origin used for OAuth redirect (e.g. `https://jobfox-api.onrender.com`). **Origin only — code appends `/oauth/google/callback`.** |
 | `WORLDWIDE_RATIO_DEFAULT` | optional | Default for new users (0.1) |
 | `MIN_SCORE_NOTIFY_DEFAULT` | optional | 6 |
@@ -409,7 +415,7 @@ Where we are vs. real-world-deployable, in honest terms.
 - LLM scoring with location awareness
 - Grounded cover letter generation
 - Three-tier apply transport (Gmail draft / SMTP / deep_link)
-- Gmail OAuth (signed state, refresh token storage, drafts API)
+- Gmail OAuth (signed state, refresh token storage, send-only API)
 - Migrations, retries, basic error handling
 - 41 unit tests
 
@@ -510,7 +516,7 @@ Ranked by what kills the business fastest.
 
 | Risk | What kills you | Mitigation |
 |---|---|---|
-| **Google revokes our OAuth app** | All Gmail drafts stop → 100% churn overnight | Pass verification early; stay on `gmail.compose` only (never `gmail.send`, which is restricted scope); behave during the review |
+| **Google revokes our OAuth app** | Gmail sending stops → 100% churn overnight | Pass verification early; stay on `gmail.send` only (sensitive, no yearly audit; compose/readonly are restricted); keep the daily send cap; behave during the review |
 | **LinkedIn blocks or sues over scraping** | Lose a major job source | Migrate core discovery to ATS APIs (Greenhouse/Lever/Workday/Ashby); treat LinkedIn as bonus, not core |
 | **LLM cost runaway** | Margin collapse | Per-user daily token budget; cache scoring per `(job_hash, cv_hash)`; use cheaper model for scoring vs. cover letter |
 | **Cover letter quality drift** | Refunds, reputation damage | A/B prompts; thumbs-up/down per draft; auto-regenerate when ratio drops |

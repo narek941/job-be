@@ -12,7 +12,7 @@ from typing import Iterator
 
 from jobfox import apply as apply_mod
 from jobfox import db, discovery, match
-from jobfox.bot import notify_match, send_deep_link_card  # forward decl: bot.py exports these
+from jobfox.bot import notify_auto_applied, notify_match, send_deep_link_card  # forward decl: bot.py exports these
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,10 @@ def _score_new_jobs(user: db.User) -> int:
     # caps spend. Anything beyond the cap stays status='new' and gets
     # scored on the next run — nothing is lost, just deferred.
     max_scores = 80
+    # Now that discovery keeps every profession, the backlog can exceed the
+    # budget. Spend it on what the user asked for first (title mentions
+    # their role or a query), then on the newest listings.
+    new_jobs = _prioritise_for_scoring(new_jobs, discovery.user_target_terms(user))
     if len(new_jobs) > max_scores:
         log.info(
             "user %d: %d new jobs, scoring first %d (budget cap)",
@@ -77,6 +81,17 @@ def _score_new_jobs(user: db.User) -> int:
         db.update_job(job["id"], score=res.score, reason=res.reason, status="scored")
         scored += 1
     return scored
+
+
+def _prioritise_for_scoring(jobs: list[db.Job], target_terms: list[str]) -> list[db.Job]:
+    """Title matches on the user's target terms first, then newest first."""
+    terms = [t.lower() for t in target_terms if t and len(t.strip()) >= 2]
+
+    def hits(job: db.Job) -> bool:
+        title = (job["title"] or "").lower()
+        return any(t in title for t in terms)
+
+    return sorted(jobs, key=lambda j: (not hits(j), -j["id"]))
 
 
 def _generate_for_match(user: db.User, job: db.Job) -> db.Job:
@@ -188,12 +203,17 @@ def run_for_user(user: db.User) -> UserPipelineResult:
         if should_auto:
             try:
                 apply_result = apply_mod.apply_to_job(user, job)
-                if apply_result.outcome in ("sent", "gmail_draft"):
+                if apply_result.outcome in ("sent", "gmail_sent", "gmail_draft"):
                     result.auto_applied += 1
                     db.log_run(user["id"], "auto_apply", "ok", f"job={job['id']}")
+                    # It really left the user's mailbox: always tell them.
+                    try:
+                        notify_auto_applied(user, job, apply_result)
+                    except Exception as e:
+                        result.errors.append(f"auto-applied notice job={job['id']}: {e}")
                 else:
-                    # Transport degraded to deep_link (e.g. Gmail draft
-                    # creation failed) — nothing was actually sent. Don't
+                    # Transport degraded to deep_link (Gmail send failed or
+                    # the daily send cap was hit) — nothing was actually sent. Don't
                     # count it as a success, don't leave the job stuck on
                     # status='applied' with no recourse, and hand the user
                     # the same deep-link card a manual Apply tap would have

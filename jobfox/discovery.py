@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 import math
 import re
-from typing import TYPE_CHECKING, Iterable, NotRequired, TypedDict
+import time
+from typing import TYPE_CHECKING, Callable, Iterable, NotRequired, TypedDict
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
@@ -142,6 +143,45 @@ def extract_email(text: str | None) -> str | None:
     return best
 
 
+# "@handle" or t.me/handle in a post. Telegram usernames are 5-32 chars
+# of [A-Za-z0-9_], starting with a letter.
+_TG_HANDLE_RE = re.compile(
+    r"(?:(?<=\s)|(?<=^)|(?<=[(:,]))@([A-Za-z][A-Za-z0-9_]{4,31})\b"
+    r"|(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{4,31})\b(?![/?]\d)",
+    re.M,
+)
+_TG_CONTACT_CONTEXT = (
+    "cv", "resume", "apply", "send", "contact", "write", "dm", "message", "hr",
+    "ուղարկ", "դիմել", "ռեզյումե", "կապ", "գրել",
+    "резюме", "отправ", "присыла", "пиши", "напиш", "связ", "контакт",
+)
+# Handles that are never a recruiter: job channels we read, and Telegram's
+# own service accounts.
+_TG_NOT_RECRUITER = frozenset({"share", "joinchat", "addstickers", "proxy", "iv", "s"})
+
+
+def extract_telegram_handle(text: str | None, *, exclude: Iterable[str] = ()) -> str | None:
+    """The recruiter's Telegram username in a post ("send CV to @hr_acme"),
+    or None. Skips bots, the job channels we read, and the post's own
+    channel; prefers a handle with "send your CV"-style words nearby."""
+    if not text:
+        return None
+    skip = {e.lower().lstrip("@") for e in exclude if e}
+    skip |= {c.lower() for c in DEFAULT_TELEGRAM_CHANNELS} | _TG_NOT_RECRUITER
+    best: str | None = None
+    best_score = -1
+    for m in _TG_HANDLE_RE.finditer(text):
+        handle = m.group(1) or m.group(2)
+        low = handle.lower()
+        if low in skip or low.endswith("bot"):
+            continue
+        context = text[max(0, m.start() - 60): m.end() + 20].lower()
+        score = 1 if any(k in context for k in _TG_CONTACT_CONTEXT) else 0
+        if score > best_score:
+            best, best_score = handle, score
+    return best
+
+
 def email_from_mailto(node) -> str | None:
     """First valid address in a mailto: link inside a BeautifulSoup node.
 
@@ -184,32 +224,136 @@ def apply_url_from_links(node) -> str | None:
 STAFFAM_BASE = "https://staff.am/en/jobs"
 STAFFAM_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
-# Title fragments for obviously non-tech jobs. Used to drop listings before
-# we spend LLM budget on them. Case-insensitive substring match.
-_NON_TECH_TITLE_HINTS = (
-    "accountant", "tax ", "auditor", "bookkeep", "cashier", "teller",
-    "lawyer", "attorney", "legal counsel", "notary",
-    "barista", "waiter", "waitress", "cook ", "chef", "cleaner", "janitor",
-    "driver", "courier", "warehouse", "guard", "security officer",
-    "sales manager", "sales agent", "sales representative", "salesperson",
-    "retail ", "store ", "shop assistant", "merchandiser",
-    "smm ", "marketing assistant", "brand manager", "copywriter",
-    "hr ", "recruiter", "human resources",
-    "doctor", "nurse", "pharmacist", "dentist",
-    "teacher", "tutor", "trainer ",
-    "operator", "consultant ",  # bank operator, financial consultant, etc.
-    "loan ", "credit specialist", "underwriter",
-    "գանձապահ", "վաճառող", "օպերատոր",  # cashier, salesperson, operator in Armenian
+# Title fragments grouped by job family. Used as a cheap pre-filter before
+# we spend LLM budget on a listing. Case-insensitive substring match.
+#
+# These used to be a fixed "non-tech" ban list applied to everyone, which
+# hid most of the Armenian market (banking, sales, admin …) from anyone who
+# isn't a developer. Now a family is only filtered out for a user whose
+# target role says nothing about it — see `title_prefilter`.
+_TITLE_FAMILIES: dict[str, tuple[str, ...]] = {
+    "finance": (
+        "accountant", "tax ", "auditor", "bookkeep", "cashier", "teller",
+        "loan ", "credit specialist", "underwriter",
+        "գանձապահ",  # hy: cashier
+    ),
+    "legal": ("lawyer", "attorney", "legal counsel", "notary"),
+    "hospitality": (
+        "barista", "waiter", "waitress", "cook ", "chef", "cleaner", "janitor",
+    ),
+    "logistics": ("driver", "courier", "warehouse"),
+    "security_guard": ("guard", "security officer"),
+    "sales": (
+        "sales manager", "sales agent", "sales representative", "salesperson",
+        "retail ", "store ", "shop assistant", "merchandiser",
+        "վաճառող",  # hy: salesperson
+    ),
+    "marketing": ("smm ", "marketing assistant", "brand manager", "copywriter"),
+    "hr": ("hr ", "recruiter", "human resources"),
+    "medical": ("doctor", "nurse", "pharmacist", "dentist"),
+    "education": ("teacher", "tutor", "trainer "),
+    "operations": (
+        "operator", "consultant ",  # bank operator, financial consultant …
+        "օպերատոր",  # hy: operator
+    ),
+}
+
+# Words in a user's target (desired role + search queries) that open a
+# family. Roots, so "accounting" and "accountant" both match "account".
+_FAMILY_TARGET_WORDS: dict[str, tuple[str, ...]] = {
+    "finance": (
+        "account", "financ", "tax", "audit", "bank", "cashier", "teller",
+        "credit", "loan", "bookkeep", "econom", "underwrit", "treasur",
+        "հաշվապահ", "գանձապահ", "բանկ", "бухгалт", "финанс", "банк", "кассир",
+    ),
+    "legal": ("law", "legal", "attorney", "notary", "jurist", "compliance", "юрист", "իրավաբան"),
+    "hospitality": (
+        "barista", "waiter", "waitress", "cook", "chef", "restaurant", "hotel",
+        "hospitality", "clean", "housekeep", "մատուցող", "խոհարար", "официант", "повар",
+    ),
+    "logistics": ("driver", "courier", "logistic", "warehouse", "delivery", "supply chain", "վարորդ", "водител"),
+    "security_guard": ("guard", "security officer", "պահակ", "охран"),
+    "sales": (
+        "sales", "sell", "retail", "store", "shop", "merchandis", "business development",
+        "վաճառ", "продаж", "продав",
+    ),
+    "marketing": ("marketing", "smm", "brand", "copywrit", "content", "social media", "маркетинг", "մարքեթինգ"),
+    "hr": ("hr", "recruit", "human resources", "talent", "people", "кадр", "рекрут"),
+    "medical": ("doctor", "nurse", "pharma", "dentist", "medic", "health", "clinic", "բժիշկ", "врач"),
+    "education": ("teacher", "tutor", "trainer", "teach", "education", "coach", "ուսուցիչ", "учител", "преподав"),
+    "operations": ("operator", "consult", "call center", "customer service", "support", "օպերատոր", "оператор"),
+}
+
+# Back-compat: the old flat list, i.e. every family at once.
+_NON_TECH_TITLE_HINTS: tuple[str, ...] = tuple(
+    h for hints in _TITLE_FAMILIES.values() for h in hints
 )
 
 
 def _looks_non_tech(title: str) -> bool:
-    """Return True for jobs whose titles obviously don't match a tech role.
-    Used to skip enrichment + scoring without an LLM call."""
+    """True when the title falls in any non-tech family. The strictest form
+    of the pre-filter (a pure tech target); kept for callers and tests."""
     if not title:
         return False
     low = title.lower()
     return any(hint in low for hint in _NON_TECH_TITLE_HINTS)
+
+
+def _term_in(word: str, text: str) -> bool:
+    """Substring match, but whole-word for short words ("hr" must not match
+    "chrome", "tax" must not match "syntax")."""
+    if len(word) <= 3:
+        return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text) is not None
+    return word in text
+
+
+def blocked_families(target_terms: Iterable[str | None]) -> frozenset[str]:
+    """Job families to pre-filter for a user with these target terms.
+
+    No target at all → nothing is blocked (we can't tell what they want, so
+    the LLM scorer decides). Otherwise a family is blocked unless one of the
+    terms mentions it, either by one of its target words or by one of its
+    title hints ("Accountant" opens finance)."""
+    text = " ".join(t for t in target_terms if t).lower().strip()
+    if not text:
+        return frozenset()
+    blocked: set[str] = set()
+    for family, hints in _TITLE_FAMILIES.items():
+        words = _FAMILY_TARGET_WORDS.get(family, ())
+        opened = any(_term_in(w, text) for w in words) or any(
+            _term_in(h.strip(), text) for h in hints
+        )
+        if not opened:
+            blocked.add(family)
+    return frozenset(blocked)
+
+
+def title_prefilter(target_terms: Iterable[str | None]):
+    """Return a `keep(title) -> bool` built from the user's target role.
+
+    A cheap, LLM-free pre-filter: drops titles in job families the user
+    hasn't asked for, keeps everything else (including titles no family
+    recognises — the scorer judges those)."""
+    blocked = blocked_families(target_terms)
+    hints = tuple(h for fam in blocked for h in _TITLE_FAMILIES[fam])
+
+    def keep(title: str) -> bool:
+        if not title or not hints:
+            return True
+        low = title.lower()
+        return not any(h in low for h in hints)
+
+    return keep
+
+
+def user_target_terms(user: "User") -> list[str]:
+    """What the user is looking for: desired role first, then queries."""
+    terms: list[str] = []
+    role = (user.get("desired_role") or "").strip()
+    if role:
+        terms.append(role)
+    terms.extend(q for q in (user.get("queries") or []) if q)
+    return terms
 
 
 def _staffam_url_ok(href: str) -> str | None:
@@ -331,37 +475,92 @@ def _staffam_enrich(client: httpx.Client, job: RawJob) -> RawJob:
     return {**job, "description": description, "recruiter_email": email}
 
 
-def discover_staffam(_queries: Iterable[str], *, max_pages: int = 5, enrich_top: int = 30) -> list[RawJob]:
-    """Scrape the staff.am job firehose and drop obvious non-tech listings.
+# staff.am has ~1,000 open jobs (2026-12) spread over a few dozen pages. Past the last page it keeps
+# serving the same "hot jobs" carousel, so we stop as soon as a page adds
+# no new URLs. The cap is only a safety net.
+STAFFAM_MAX_PAGES = 80
+
+# Discovery runs once per user in the same process. The listing firehose
+# and the detail pages are the same for everyone, so we cache them for a
+# while: the second user of a cron run costs staff.am zero requests.
+_STAFFAM_CACHE_TTL = 45 * 60  # seconds
+_staffam_listing_cache: tuple[float, list[RawJob]] | None = None
+_staffam_detail_cache: dict[str, tuple[float, RawJob]] = {}
+
+
+def _staffam_firehose(client: httpx.Client, max_pages: int) -> list[RawJob]:
+    """Every listing on staff.am, walking pages until nothing new appears."""
+    global _staffam_listing_cache
+    now = time.monotonic()
+    if _staffam_listing_cache and now - _staffam_listing_cache[0] < _STAFFAM_CACHE_TTL:
+        return list(_staffam_listing_cache[1])
+    listings: dict[str, RawJob] = {}
+    pages_read = 0
+    for page in range(1, max_pages + 1):
+        try:
+            page_jobs = _staffam_list_page(client, page)
+        except httpx.HTTPError as e:
+            log.warning("staff.am page %d failed: %s", page, e)
+            break
+        pages_read = page
+        added = 0
+        for j in page_jobs:
+            if j["url"] not in listings:
+                listings[j["url"]] = j
+                added += 1
+        if added == 0:
+            break
+    log.info("staff.am: %d listings over %d pages", len(listings), pages_read)
+    out = list(listings.values())
+    if out:
+        _staffam_listing_cache = (now, out)
+    return list(out)
+
+
+def _staffam_enrich_cached(client: httpx.Client, job: RawJob) -> RawJob:
+    now = time.monotonic()
+    hit = _staffam_detail_cache.get(job["url"])
+    if hit and now - hit[0] < _STAFFAM_CACHE_TTL:
+        return {**job, "description": hit[1]["description"], "recruiter_email": hit[1]["recruiter_email"]}
+    enriched = _staffam_enrich(client, job)
+    if enriched.get("description"):
+        _staffam_detail_cache[job["url"]] = (now, enriched)
+    return enriched
+
+
+def _reset_staffam_cache() -> None:
+    """For tests."""
+    global _staffam_listing_cache, _ijobam_cache
+    _staffam_listing_cache = None
+    _ijobam_cache = None
+    _staffam_detail_cache.clear()
+
+
+def discover_staffam(
+    _queries: Iterable[str],
+    *,
+    keep_title: Callable[[str], bool] | None = None,
+    max_pages: int = STAFFAM_MAX_PAGES,
+    enrich_top: int = 60,
+) -> list[RawJob]:
+    """Read the whole staff.am board and keep the titles this user wants.
 
     `_queries` is unused — staff.am's `?search=` is a no-op for guests, so
-    we walk the main feed and filter by title heuristics. Kept in the
-    signature so callers (and the orchestrator) don't need to change.
+    we walk the main feed and filter by `keep_title` (built from the user's
+    target role by `title_prefilter`). Without one, every listing is kept.
     """
-    listings: dict[str, RawJob] = {}  # url -> job
+    keep = keep_title or (lambda _t: True)
     headers = {"User-Agent": USER_AGENT}
-    skipped_non_tech = 0
     with httpx.Client(timeout=STAFFAM_TIMEOUT, headers=headers, follow_redirects=True) as client:
-        for page in range(1, max_pages + 1):
-            try:
-                page_jobs = _staffam_list_page(client, page)
-            except httpx.HTTPError as e:
-                log.warning("staff.am page %d failed: %s", page, e)
-                break
-            if not page_jobs:
-                break
-            for j in page_jobs:
-                if _looks_non_tech(j["title"]):
-                    skipped_non_tech += 1
-                    continue
-                listings.setdefault(j["url"], j)
-
+        firehose = _staffam_firehose(client, max_pages)
+        listings = {j["url"]: j for j in firehose if keep(j["title"])}
+        skipped = len(firehose) - len(listings)
         to_enrich = list(listings.values())[:enrich_top]
         for j in to_enrich:
-            listings[j["url"]] = _staffam_enrich(client, j)
+            listings[j["url"]] = _staffam_enrich_cached(client, j)
     log.info(
-        "staff.am: %d candidate listings (%d enriched, %d non-tech skipped)",
-        len(listings), len(to_enrich), skipped_non_tech,
+        "staff.am: %d candidate listings (%d enriched, %d filtered by target role)",
+        len(listings), len(to_enrich), skipped,
     )
     return list(listings.values())
 
@@ -373,7 +572,7 @@ def discover_staffam(_queries: Iterable[str], *, max_pages: int = 5, enrich_top:
 JOBAM_FEED = "https://job.am/api/jobs/feed/"
 
 
-def discover_jobam(*, limit: int = 60) -> list[RawJob]:
+def discover_jobam(*, keep_title: Callable[[str], bool] | None = None, limit: int = 60) -> list[RawJob]:
     """Parse job.am's public RSS feed. Each item is one vacancy.
 
     The feed is the cheapest source we have: no JS rendering, no rate limit
@@ -391,6 +590,7 @@ def discover_jobam(*, limit: int = 60) -> list[RawJob]:
 
     # html.parser handles RSS items fine and avoids requiring lxml.
     soup = BeautifulSoup(r.text, "html.parser")
+    keep = keep_title or (lambda _t: True)
     out: list[RawJob] = []
     skipped_non_tech = 0
     for item in soup.find_all("item")[:limit * 2]:
@@ -407,7 +607,7 @@ def discover_jobam(*, limit: int = 60) -> list[RawJob]:
             url_text = (str(nxt).strip() if nxt else "")
         if not title or not url_text:
             continue
-        if _looks_non_tech(title):
+        if not keep(title):
             skipped_non_tech += 1
             continue
         author_el = item.find("author")
@@ -431,7 +631,85 @@ def discover_jobam(*, limit: int = 60) -> list[RawJob]:
         ))
         if len(out) >= limit:
             break
-    log.info("job.am: %d listings (%d non-tech skipped)", len(out), skipped_non_tech)
+    log.info("job.am: %d listings (%d filtered by target role)", len(out), skipped_non_tech)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ijob.am (WordPress job board with a public REST API, all professions)
+# ---------------------------------------------------------------------------
+
+IJOBAM_API = "https://ijob.am/wp-json/wp/v2/job-listings"
+_IJOBAM_FIELDS = "id,link,title,content,meta,date"
+_ijobam_cache: tuple[float, list[RawJob]] | None = None
+
+
+def _ijobam_item(item: dict) -> RawJob | None:
+    post_id = item.get("id")
+    title_html = ((item.get("title") or {}).get("rendered") or "").strip()
+    if not post_id or not title_html:
+        return None
+    title = BeautifulSoup(title_html, "html.parser").get_text(" ", strip=True)
+    meta = item.get("meta") or {}
+    if meta.get("_filled"):
+        return None
+    content_html = (item.get("content") or {}).get("rendered") or ""
+    content_soup = BeautifulSoup(content_html, "html.parser") if content_html else None
+    desc = content_soup.get_text("\n", strip=True) if content_soup else None
+    url = ijob_url(post_id)
+    email = email_from_mailto(content_soup) or extract_email(desc)
+    return RawJob(
+        url=url,
+        source="ijob_am",
+        title=title[:200],
+        company=(meta.get("_company_name") or "").strip() or None,
+        location=(meta.get("_job_location") or "").strip() or "Armenia",
+        description=desc[:8000] if desc else None,
+        salary=None,
+        recruiter_email=email,
+        apply_url=None if email else (item.get("link") or url),
+    )
+
+
+def discover_ijobam(
+    *, keep_title: Callable[[str], bool] | None = None, max_pages: int = 3,
+) -> list[RawJob]:
+    """Newest ijob.am vacancies through WordPress's public REST API.
+
+    iJob.am aggregates most Armenian boards (~100 new jobs a week), and its
+    robots.txt allows everything. 100 per page, newest first; 3 pages is
+    about three weeks. Cached across users like staff.am."""
+    global _ijobam_cache
+    keep = keep_title or (lambda _t: True)
+    now = time.monotonic()
+    if _ijobam_cache and now - _ijobam_cache[0] < _STAFFAM_CACHE_TTL:
+        all_jobs = list(_ijobam_cache[1])
+    else:
+        all_jobs = []
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        with httpx.Client(timeout=STAFFAM_TIMEOUT, headers=headers, follow_redirects=True) as client:
+            for page in range(1, max_pages + 1):
+                try:
+                    r = client.get(IJOBAM_API, params={
+                        "per_page": "100", "page": str(page), "_fields": _IJOBAM_FIELDS,
+                    })
+                    if r.status_code == 400:  # past the last page
+                        break
+                    r.raise_for_status()
+                    items = r.json()
+                except (httpx.HTTPError, ValueError) as e:
+                    log.warning("ijob.am page %d failed: %s", page, e)
+                    break
+                if not isinstance(items, list) or not items:
+                    break
+                for it in items:
+                    j = _ijobam_item(it) if isinstance(it, dict) else None
+                    if j:
+                        all_jobs.append(j)
+        if all_jobs:
+            _ijobam_cache = (now, list(all_jobs))
+    out = [j for j in all_jobs if keep(j["title"])]
+    log.info("ijob.am: %d listings (%d filtered by target role)", len(out), len(all_jobs) - len(out))
     return out
 
 
@@ -488,7 +766,8 @@ def _myjob_enrich(client: httpx.Client, job: RawJob) -> RawJob:
     return {**job, "description": description, "recruiter_email": email}
 
 
-def discover_myjobam(*, enrich_top: int = 25) -> list[RawJob]:
+def discover_myjobam(*, keep_title: Callable[[str], bool] | None = None, enrich_top: int = 25) -> list[RawJob]:
+    keep = keep_title or (lambda _t: True)
     headers = {"User-Agent": USER_AGENT}
     out: dict[str, RawJob] = {}
     skipped_non_tech = 0
@@ -504,7 +783,7 @@ def discover_myjobam(*, enrich_top: int = 25) -> list[RawJob]:
             j = _myjob_parse_card(a)
             if not j:
                 continue
-            if _looks_non_tech(j["title"]):
+            if not keep(j["title"]):
                 skipped_non_tech += 1
                 continue
             out.setdefault(j["url"], j)
@@ -513,7 +792,7 @@ def discover_myjobam(*, enrich_top: int = 25) -> list[RawJob]:
         for j in to_enrich:
             out[j["url"]] = _myjob_enrich(client, j)
     log.info(
-        "myjob.am: %d listings (%d enriched, %d non-tech skipped)",
+        "myjob.am: %d listings (%d enriched, %d filtered by target role)",
         len(out), len(to_enrich), skipped_non_tech,
     )
     return list(out.values())
@@ -575,6 +854,12 @@ def _patch_jobspy_country_tolerance() -> None:
         return
     from jobspy.model import Country  # type: ignore[import-not-found]
 
+    if not hasattr(Country, "from_string"):
+        # python-jobspy >= 1.5 dropped Country.from_string and keeps 3-part
+        # locations as plain strings, so the bug is gone upstream. Without
+        # this guard the patch itself raised and took discovery down.
+        _jobspy_patched = True
+        return
     _original = Country.from_string.__func__
 
     @classmethod
@@ -679,15 +964,18 @@ def discover_linkedin(
 # ---------------------------------------------------------------------------
 
 # Channels every user is subscribed to, always. /channels can only add
-# extras on top — these can never be removed. (djinni_jobs_bot is a bot,
-# not a channel: t.me/s/ has no public feed for it, so scraping yields
-# nothing — kept here so it survives if Telegram ever exposes one.)
+# extras on top — these can never be removed. Each one was checked to have
+# a public t.me/s/ preview (2026-12-08); djinni_jobs_bot was dropped because
+# it is a bot with no public feed and never yielded anything.
 DEFAULT_TELEGRAM_CHANNELS: tuple[str, ...] = (
     "staffam",
-    "Gortsiam",
+    # iJob.am reposts listings from most Armenian boards, all professions
+    # (iJobAm: daily digests per category; iJobAm_IT: one post per IT job).
+    "iJobAm",
+    "iJobAm_IT",
     "bestjobinarmenia",
     "vgrecruitingit",
-    "djinni_jobs_bot",
+    "Gortsiam",
 )
 
 
@@ -704,10 +992,55 @@ def _tg_keyword_match(text: str, keywords: list[str]) -> bool:
     return any(k.lower() in low for k in keywords if k)
 
 
+# iJob.am posts link each vacancy as https://ijob.am/?p=<id> (with the
+# query string HTML-escaped twice, hence the loose match). We use that URL
+# as the job's identity so the same vacancy from the digest channel, the IT
+# channel and the ijob.am API collapses into one row.
+_IJOB_JOB_LINK_RE = re.compile(r"ijob\.am/\?p=(\d+)")
+_IJOB_ID_LINE_RE = re.compile(r"🆔\s*(\d{5,})")
+_IJOB_CHANNELS = frozenset({"ijobam", "ijobam_it"})
+
+
+def ijob_url(post_id: str | int) -> str:
+    return f"https://ijob.am/?p={post_id}"
+
+
+def _ijob_digest_jobs(text_el, post_url: str) -> list[RawJob]:
+    """Split an iJob.am digest post ("🗂 #Category · N new jobs", then
+    "💼 <title> / 🏢 <company>" blocks) into one RawJob per vacancy."""
+    out: list[RawJob] = []
+    anchors = text_el.select("a[href]")
+    for i, a in enumerate(anchors):
+        m = _IJOB_JOB_LINK_RE.search(a.get("href") or "")
+        if not m or "utm_content=company" in (a.get("href") or ""):
+            continue
+        title = a.get_text(" ", strip=True).lstrip("💼").strip()
+        if not title:
+            continue
+        company = None
+        nxt = anchors[i + 1] if i + 1 < len(anchors) else None
+        if nxt is not None and "/companies/" in (nxt.get("href") or ""):
+            company = nxt.get_text(" ", strip=True) or None
+        url = ijob_url(m.group(1))
+        out.append(RawJob(
+            url=url,
+            source="telegram",
+            title=title[:200],
+            company=company,
+            location="Armenia",
+            description=f"{title}\n{company or ''}\n(via iJob.am Telegram: {post_url})".strip(),
+            salary=None,
+            recruiter_email=None,
+            apply_url=url,
+        ))
+    return out
+
+
 def _tg_parse_page(html: str) -> list[RawJob]:
     soup = BeautifulSoup(html, "html.parser")
     out: list[RawJob] = []
     for msg in soup.select(".tgme_widget_message"):
+        channel = (msg.get("data-post") or "").split("/", 1)[0].lower()
         date_a = msg.select_one("a.tgme_widget_message_date")
         if not date_a or not date_a.get("href"):
             continue
@@ -720,6 +1053,28 @@ def _tg_parse_page(html: str) -> list[RawJob]:
         text_el = msg.select_one(".tgme_widget_message_text")
         raw = text_el.get_text("\n", strip=True) if text_el else ""
         if len(raw) < 20:
+            continue
+        if channel in _IJOB_CHANNELS:
+            digest = _ijob_digest_jobs(text_el, clean_url(href))
+            if digest:
+                out.extend(digest)
+                continue
+            id_match = _IJOB_ID_LINE_RE.search(raw)
+            if not id_match:
+                continue  # exchange rates, promos: not a vacancy
+            lines = [ln.strip() for ln in raw.split("\n") if ln.strip()]
+            url = ijob_url(id_match.group(1))
+            out.append(RawJob(
+                url=url,
+                source="telegram",
+                title=lines[0][:200],
+                company=lines[1][:200] if len(lines) > 1 else None,
+                location="Armenia",
+                description=raw[:8000],
+                salary=None,
+                recruiter_email=email_from_mailto(text_el) or extract_email(raw),
+                apply_url=url,
+            ))
             continue
         title = raw.split("\n", 1)[0].strip()[:200] or f"Post {href.rsplit('/', 1)[-1]}"
         email = email_from_mailto(text_el) or extract_email(raw)
@@ -847,9 +1202,10 @@ def _persist(user_id: int, jobs: Iterable[RawJob]) -> tuple[int, int]:
 def discover_for_user(user: "User") -> dict[str, dict[str, int]]:
     """Run all sources for one user. Returns per-source counts."""
     result: dict[str, dict[str, int]] = {}
+    keep_title = title_prefilter(user_target_terms(user))
 
     # 1) staff.am — Armenia-first, always run.
-    staffam = discover_staffam(user["queries"])
+    staffam = discover_staffam(user["queries"], keep_title=keep_title)
     n, u = _persist(user["id"], staffam)
     result["staff_am"] = {"discovered": len(staffam), "new": n, "updated": u, **_email_stats(staffam)}
 
@@ -867,7 +1223,7 @@ def discover_for_user(user: "User") -> dict[str, dict[str, int]]:
 
     # 1b) job.am — bilingual RSS feed, cheap.
     try:
-        jobam = discover_jobam()
+        jobam = discover_jobam(keep_title=keep_title)
     except Exception as e:
         log.warning("job.am discovery failed: %s", e)
         jobam = []
@@ -876,17 +1232,26 @@ def discover_for_user(user: "User") -> dict[str, dict[str, int]]:
 
     # 1c) myjob.am — classic HTML board, mostly Yerevan IT.
     try:
-        myjob = discover_myjobam()
+        myjob = discover_myjobam(keep_title=keep_title)
     except Exception as e:
         log.warning("myjob.am discovery failed: %s", e)
         myjob = []
     n, u = _persist(user["id"], myjob)
     result["myjob_am"] = {"discovered": len(myjob), "new": n, "updated": u, **_email_stats(myjob)}
 
+    # 1d) ijob.am — aggregator with a public JSON API, every profession.
+    try:
+        ijob = discover_ijobam(keep_title=keep_title)
+    except Exception as e:
+        log.warning("ijob.am discovery failed: %s", e)
+        ijob = []
+    n, u = _persist(user["id"], ijob)
+    result["ijob_am"] = {"discovered": len(ijob), "new": n, "updated": u, **_email_stats(ijob)}
+
     # 2) LinkedIn — a default source that always runs. Capped to
     # floor(local_pool * worldwide_ratio), bounded [5, 20] so a low ratio
     # (or an empty local pool) can't switch LinkedIn off entirely.
-    local_pool = len(staffam) + len(jobam) + len(myjob)
+    local_pool = len(staffam) + len(jobam) + len(myjob) + len(ijob)
     cap = min(20, max(5, math.floor(local_pool * user["worldwide_ratio"])))
     linkedin = discover_linkedin(
         user["queries"],
