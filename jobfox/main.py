@@ -251,6 +251,12 @@ def cron(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]
             reply_tracking.run_all()
         except Exception:
             log.exception("post-pipeline reply poll failed")
+        # "Did they reply?" prompts ride on the daily run too, since the
+        # hourly /cron/replies trigger isn't scheduled everywhere yet.
+        try:
+            reply_tracking.send_reply_prompts()
+        except Exception:
+            log.exception("post-pipeline reply prompts failed")
 
     threading.Thread(target=_run, daemon=True).start()
     return {"status": "started"}
