@@ -42,6 +42,10 @@ def _score_new_jobs(user: db.User) -> int:
     # caps spend. Anything beyond the cap stays status='new' and gets
     # scored on the next run — nothing is lost, just deferred.
     max_scores = 80
+    # Now that discovery keeps every profession, the backlog can exceed the
+    # budget. Spend it on what the user asked for first (title mentions
+    # their role or a query), then on the newest listings.
+    new_jobs = _prioritise_for_scoring(new_jobs, discovery.user_target_terms(user))
     if len(new_jobs) > max_scores:
         log.info(
             "user %d: %d new jobs, scoring first %d (budget cap)",
@@ -77,6 +81,17 @@ def _score_new_jobs(user: db.User) -> int:
         db.update_job(job["id"], score=res.score, reason=res.reason, status="scored")
         scored += 1
     return scored
+
+
+def _prioritise_for_scoring(jobs: list[db.Job], target_terms: list[str]) -> list[db.Job]:
+    """Title matches on the user's target terms first, then newest first."""
+    terms = [t.lower() for t in target_terms if t and len(t.strip()) >= 2]
+
+    def hits(job: db.Job) -> bool:
+        title = (job["title"] or "").lower()
+        return any(t in title for t in terms)
+
+    return sorted(jobs, key=lambda j: (not hits(j), -j["id"]))
 
 
 def _generate_for_match(user: db.User, job: db.Job) -> db.Job:

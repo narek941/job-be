@@ -167,7 +167,13 @@ def test_tg_parse_page_skips_apply_url_when_email_present() -> None:
 def test_jobspy_country_patch_tolerates_unknown_countries() -> None:
     from jobspy.model import Country  # type: ignore[import-not-found]
 
-    _patch_jobspy_country_tolerance()
+    _patch_jobspy_country_tolerance()  # must never raise
+    if not hasattr(Country, "from_string"):
+        # jobspy >= 1.5 no longer parses countries from job locations.
+        from jobspy.linkedin.util import parse_location  # type: ignore[import-not-found]
+
+        assert parse_location("Yerevan, Yerevan, Armenia").country == "Armenia"
+        return
     # Armenia (and most of the post-Soviet region) has no entry in jobspy's
     # Country enum — unpatched, this raises ValueError and kills the whole
     # LinkedIn page fetch for any search that surfaces an Armenia-based job.

@@ -46,7 +46,7 @@ EventType = Literal[
     "applied", "skipped", "muted", "reply_received",
     "interview", "offer", "rejected",
 ]
-JobSource = Literal["staff_am", "job_am", "myjob_am", "linkedin", "telegram"]
+JobSource = Literal["staff_am", "job_am", "myjob_am", "ijob_am", "linkedin", "telegram"]
 
 
 class User(TypedDict):

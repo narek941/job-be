@@ -96,6 +96,7 @@ _SOURCE_LABELS: dict[str, str] = {
     "staff_am": "staff.am",
     "job_am": "job.am",
     "myjob_am": "myjob.am",
+    "ijob_am": "iJob.am",
     "linkedin": "LinkedIn",
     "telegram": "Telegram",
 }
