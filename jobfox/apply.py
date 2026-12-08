@@ -229,12 +229,23 @@ def apply_to_job(user: db.User, job: db.Job) -> ApplyResult:
     # user's own account (right From:, replies land with them). SMTP only
     # fires if a bot-shared inbox is configured AND we have a recipient.
     # Everything else is assisted apply (deep_link).
-    has_gmail = bool(user.get("gmail_refresh_token"))
+    # The refresh token alone isn't enough: minting an access token needs
+    # the OAuth client id/secret on *this* process. The Render cron service
+    # doesn't always carry them, and refreshing without them would look like
+    # a dead token and wipe the user's Gmail connection.
+    s = settings()
+    oauth_client_ready = bool(
+        getattr(s, "google_client_id", "") and getattr(s, "google_client_secret", "")
+    )
+    has_gmail = bool(user.get("gmail_refresh_token")) and oauth_client_ready
+    if user.get("gmail_refresh_token") and not oauth_client_ready:
+        log.warning("Gmail connected for user=%d but GOOGLE_CLIENT_ID/SECRET are "
+                    "missing in this process; using assisted apply", user["id"])
     cap_reached = False
     if has_gmail and to_email:
         cap_reached = db.sends_last_24h(user["id"]) >= GMAIL_DAILY_SEND_CAP
     gmail_send = has_gmail and bool(to_email) and not cap_reached
-    can_smtp_send = bool(to_email) and settings().smtp_configured and not has_gmail
+    can_smtp_send = bool(to_email) and s.smtp_configured and not has_gmail
     tg_handle = telegram_handle_for(job)
 
     initial_status = "queued" if (gmail_send or can_smtp_send) else "deep_link"

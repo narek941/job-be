@@ -41,6 +41,9 @@ log = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # httpx logs every request URL at INFO, and Telegram Bot API URLs contain
+    # the bot token. Keep tokens out of the logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     # Validate config and run migrations up front so a misconfigured deploy
     # fails fast instead of at first request.
     _ = settings()
