@@ -139,6 +139,7 @@ def oauth_google_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
+    scope: str | None = None,
 ) -> HTMLResponse:
     """Google redirects the user's browser here after they grant /
     deny the consent screen kicked off by /connect_gmail in Telegram.
@@ -169,6 +170,20 @@ def oauth_google_callback(
             _OAUTH_ERR_HTML.format(reason="Unknown chat — /start the bot first."),
             status_code=400,
         )
+
+    # Google's consent screen shows each Gmail permission as a checkbox that
+    # starts unchecked, so a user can "connect" without granting send.
+    # Catch that here instead of at the first Apply tap.
+    if scope is not None and not gmail_api.grants_send(scope):
+        msg = (
+            "Google didn't grant permission to send email. Run /connect_gmail "
+            "again and tick the box next to \"Send email on your behalf\"."
+        )
+        try:
+            telegram_api.send_message(chat_id, "⚠️ " + msg)
+        except Exception:
+            pass
+        return HTMLResponse(_OAUTH_ERR_HTML.format(reason=msg), status_code=400)
 
     try:
         refresh_token, gmail_address = gmail_api.exchange_code(code)

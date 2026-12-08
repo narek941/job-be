@@ -67,6 +67,20 @@ SCOPES = [
     "openid",
 ]
 
+_SEND_CAPABLE_SCOPES = (
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://mail.google.com/",
+)
+
+
+def grants_send(scope: str) -> bool:
+    """True if a space-separated granted-scope string lets us send mail."""
+    granted = set(scope.split())
+    return any(s in granted for s in _SEND_CAPABLE_SCOPES)
+
+
 _OAUTH_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
