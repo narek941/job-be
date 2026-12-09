@@ -123,3 +123,37 @@ def download_file(file_path: str) -> bytes:
         r = client.get(url)
         r.raise_for_status()
         return r.content
+
+
+# Updates the bot needs. Button taps (Apply, Skip, Interview…) arrive as
+# callback_query; if the webhook was registered with allowed_updates set to
+# only ["message"], commands work but every button silently does nothing.
+REQUIRED_UPDATES = ("message", "callback_query")
+
+
+def ensure_webhook_updates(secret_token: str = "") -> dict[str, Any]:
+    """Log the webhook's state and make sure button taps are delivered.
+
+    Keeps the registered URL as it is. Only re-registers it when Telegram
+    has been told to drop callback_query updates. Returns getWebhookInfo.
+    """
+    info = _post("getWebhookInfo", {})
+    url = info.get("url") or ""
+    allowed = info.get("allowed_updates") or []
+    host = url.split("/")[2] if url.count("/") >= 2 else "(none)"
+    log.info(
+        "telegram webhook: host=%s pending=%s allowed_updates=%s last_error=%s",
+        host, info.get("pending_update_count"), allowed or "all",
+        info.get("last_error_message") or "-",
+    )
+    missing = [u for u in REQUIRED_UPDATES if allowed and u not in allowed]
+    if url and missing:
+        payload: dict[str, Any] = {
+            "url": url,
+            "allowed_updates": sorted(set(allowed) | set(REQUIRED_UPDATES)),
+        }
+        if secret_token:
+            payload["secret_token"] = secret_token
+        _post("setWebhook", payload)
+        log.warning("telegram webhook: re-registered to receive %s", ", ".join(missing))
+    return info
