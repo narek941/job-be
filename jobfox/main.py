@@ -38,6 +38,17 @@ from jobfox.config import settings
 log = logging.getLogger(__name__)
 
 
+def _check_webhook() -> None:
+    """Make sure Telegram delivers button taps, without blocking startup."""
+    s = settings()
+    if not s.telegram_bot_token:
+        return
+    try:
+        telegram_api.ensure_webhook_updates(s.telegram_webhook_secret)
+    except Exception:
+        log.exception("telegram webhook check failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -49,6 +60,7 @@ async def lifespan(app: FastAPI):
     _ = settings()
     analytics.init_sentry()
     db.run_migrations()
+    threading.Thread(target=_check_webhook, daemon=True).start()
     log.info("startup complete")
     yield
 
