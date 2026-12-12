@@ -201,6 +201,28 @@ def notify_auto_applied(user: db.User, job: db.Job, result: apply_mod.ApplyResul
     )
 
 
+def run_summary_text(result: Any) -> str:
+    """One message at the end of a daily run: what went out on its own and
+    what still needs a tap."""
+    waiting = result.notified + result.auto_failed
+    lines = ["🦊 *Today's run*", ""]
+    lines.append(f"✅ Sent automatically: {result.auto_applied}")
+    for title in result.auto_applied_jobs[:10]:
+        lines.append(f"  • {_md_escape(title)}")
+    if waiting:
+        lines.append(
+            f"👆 Need you: {waiting}. These apply through a form or a "
+            "Telegram chat, or have no email. Tap *Apply* on their cards above."
+        )
+    return "\n".join(lines)
+
+
+def notify_run_summary(user: db.User, result: Any) -> None:
+    telegram_api.send_message(
+        user["tg_chat_id"], run_summary_text(result), parse_mode="Markdown",
+    )
+
+
 def handle_update(update: dict[str, Any]) -> None:
     parsed = parse_update(update)
     if parsed is None:
