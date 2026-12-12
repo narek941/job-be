@@ -55,8 +55,9 @@ def test_deep_link_card_offers_apply_url_button_when_no_email(monkeypatch):
 
     card = sent[0]
     buttons = card["reply_markup"]["inline_keyboard"]
-    assert buttons[0] == [{"text": "✅ Apply directly", "url": job["apply_url"]}]
-    assert "Direct apply link found" in card["text"]
+    assert buttons[0] == [{"text": "📝 Open application form", "url": job["apply_url"]}]
+    assert "Apply on the site" in card["text"]
+    assert sent[1]["text"].startswith("Cover letter to paste:")
 
 
 def test_deep_link_card_falls_back_to_compose_when_no_apply_url(monkeypatch):
@@ -88,3 +89,22 @@ def test_deep_link_card_ignores_apply_url_when_recruiter_email_present(monkeypat
     card = sent[0]
     buttons = card["reply_markup"]["inline_keyboard"]
     assert buttons[0][0]["text"] == "📧 Compose in Gmail"
+
+
+def test_deep_link_card_opens_listing_form_for_board_jobs(monkeypatch):
+    """LinkedIn / staff.am jobs without an email apply through the site's
+    form: the listing itself is where the form lives."""
+    sent = _capture_sends(monkeypatch)
+    job = _job(source="linkedin", url="https://www.linkedin.com/jobs/view/1", apply_url=None)
+    user = _user()
+    result = ApplyResult(
+        outcome="deep_link", apply_id=4, to_email=None, subject="s", body="Dear team,\n\nHello.",
+    )
+
+    bot.send_deep_link_card(user, job, result, chat_id=user["tg_chat_id"])
+
+    card = sent[0]
+    buttons = card["reply_markup"]["inline_keyboard"]
+    assert buttons[0] == [{"text": "📝 Open application form", "url": job["url"]}]
+    assert "Add the recruiter email" not in card["text"]
+    assert "Dear team" in sent[1]["text"] and "To:" not in sent[1]["text"]

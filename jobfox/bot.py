@@ -201,6 +201,28 @@ def notify_auto_applied(user: db.User, job: db.Job, result: apply_mod.ApplyResul
     )
 
 
+def run_summary_text(result: Any) -> str:
+    """One message at the end of a daily run: what went out on its own and
+    what still needs a tap."""
+    waiting = result.notified + result.auto_failed
+    lines = ["🦊 *Today's run*", ""]
+    lines.append(f"✅ Sent automatically: {result.auto_applied}")
+    for title in result.auto_applied_jobs[:10]:
+        lines.append(f"  • {_md_escape(title)}")
+    if waiting:
+        lines.append(
+            f"👆 Need you: {waiting}. These apply through a form or a "
+            "Telegram chat, or have no email. Tap *Apply* on their cards above."
+        )
+    return "\n".join(lines)
+
+
+def notify_run_summary(user: db.User, result: Any) -> None:
+    telegram_api.send_message(
+        user["tg_chat_id"], run_summary_text(result), parse_mode="Markdown",
+    )
+
+
 def handle_update(update: dict[str, Any]) -> None:
     parsed = parse_update(update)
     if parsed is None:
@@ -874,8 +896,20 @@ def _cb_apply(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
         telegram_api.answer_callback(cb.callback_id, "Already applied.")
         return
     if not job["cover_letter"]:
-        telegram_api.answer_callback(cb.callback_id, "No cover letter yet.", show_alert=True)
-        return
+        # Older cards (or a failed generation at match time): write it now
+        # instead of leaving the Apply button dead.
+        from jobfox.pipeline import _generate_for_match
+
+        try:
+            job = _generate_for_match(user, job)
+        except Exception:
+            log.exception("cover letter on tap failed job=%d", job["id"])
+        if not job["cover_letter"]:
+            telegram_api.answer_callback(
+                cb.callback_id, "Couldn't write a cover letter. Try again in a minute.",
+                show_alert=True,
+            )
+            return
     try:
         result = apply_mod.apply_to_job(user, job)
     except apply_mod.QuotaExceeded as q:
@@ -965,7 +999,15 @@ def send_deep_link_card(
     )
     missing_recipient = not result.to_email
     tg_handle = result.telegram_handle if missing_recipient else None
-    apply_url = job.get("apply_url") if missing_recipient and not tg_handle else None
+    # No email and no Telegram contact: the job is applied to on a web form
+    # (LinkedIn, staff.am, a company careers page). Send the user straight to
+    # it with the CV and cover letter ready to upload/paste. A Telegram post
+    # with no link has no form to open, so it keeps the email fallback.
+    apply_url = None
+    if missing_recipient and not tg_handle:
+        apply_url = job.get("apply_url") or (
+            job.get("url") if job.get("source") != "telegram" else None
+        )
     if tg_handle:
         note = (
             f"💬 *Apply on Telegram* — the post asks for a message to "
@@ -974,9 +1016,9 @@ def send_deep_link_card(
         )
     elif apply_url:
         note = (
-            "🔗 *Direct apply link found* — no recruiter email on this "
-            "post. Cover letter + CV below in case the destination wants "
-            "one pasted in."
+            "📝 *Apply on the site* — this job takes applications through "
+            "a form. Tap *Open application form*, upload the CV below and "
+            "paste the cover letter below."
         )
     elif missing_recipient:
         note = (
@@ -1004,7 +1046,7 @@ def send_deep_link_card(
             callback_id,
             "Reconnect Gmail" if result.needs_gmail_reauth
             else "Message ready" if tg_handle
-            else "Apply link ready" if apply_url
+            else "Form link ready" if apply_url
             else "Add recipient" if missing_recipient
             else "Draft ready",
         )
@@ -1012,7 +1054,7 @@ def send_deep_link_card(
     if tg_handle:
         first_row = [{"text": f"💬 Message @{tg_handle}", "url": telegram_message_url(tg_handle, result)}]
     elif apply_url:
-        first_row = [{"text": "✅ Apply directly", "url": apply_url}]
+        first_row = [{"text": "📝 Open application form", "url": apply_url}]
     else:
         first_row = [{"text": "📧 Compose in Gmail", "url": compose_url}]
     reply_markup = {"inline_keyboard": [
@@ -1035,6 +1077,7 @@ def send_deep_link_card(
         telegram_api.send_message(
             chat_id,
             "```\n" + telegram_message_text(result) + "\n```" if tg_handle
+            else "Cover letter to paste:\n```\n" + result.body.strip() + "\n```" if apply_url
             else _draft_template_text(result),
             parse_mode="Markdown",
         )
@@ -1049,6 +1092,7 @@ def send_deep_link_card(
                 content=bytes(user["cv_pdf"]),
                 caption=(
                     f"📎 Forward this to @{tg_handle}." if tg_handle
+                    else "📎 Upload this CV to the application form." if apply_url
                     else "📎 Attach this to the draft above."
                 ),
             )

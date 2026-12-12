@@ -67,6 +67,7 @@ def _stub_pipeline_stages(monkeypatch):
     monkeypatch.setattr(pipeline, "_score_new_jobs", lambda user: 0)
     monkeypatch.setattr(pipeline.db, "log_run", lambda *a, **k: None)
     monkeypatch.setattr(pipeline.db, "utcnow", lambda: "2026-06-30T00:00:00Z")
+    monkeypatch.setattr(pipeline, "notify_run_summary", lambda user, result: None)
 
 
 def _stub_candidate(monkeypatch, job: dict):
@@ -175,3 +176,32 @@ def test_should_auto_gating_falls_back_to_notify(
     assert result.auto_failed == 0
     assert result.notified == 1
     assert notify_calls == [job]
+
+
+def test_run_summary_lists_auto_sent_and_waiting():
+    from jobfox import bot
+
+    r = pipeline.UserPipelineResult(user_id=1, notified=2, auto_applied=1, auto_failed=1,
+                                    auto_applied_jobs=["Full-Stack Developer — Acme"])
+    text = bot.run_summary_text(r)
+    assert "Sent automatically: 1" in text
+    assert "Full-Stack Developer" in text
+    assert "Need you: 3" in text
+
+
+def test_auto_apply_success_is_named_in_summary(monkeypatch, update_job_calls):
+    user = _user()
+    job = _job()
+    _stub_candidate(monkeypatch, job)
+    summaries = []
+    monkeypatch.setattr(pipeline, "notify_run_summary", lambda u, r: summaries.append(r))
+    monkeypatch.setattr(
+        apply_mod, "apply_to_job",
+        lambda u, j: apply_mod.ApplyResult(
+            outcome="gmail_sent", apply_id=1, to_email=j["recruiter_email"],
+            subject="s", body="b", gmail_address="me@gmail.com",
+        ),
+    )
+    pipeline.run_for_user(user)
+    assert len(summaries) == 1 and summaries[0].auto_applied == 1
+    assert summaries[0].auto_applied_jobs

@@ -12,7 +12,7 @@ from typing import Iterator
 
 from jobfox import apply as apply_mod
 from jobfox import db, discovery, match
-from jobfox.bot import notify_auto_applied, notify_match, send_deep_link_card  # forward decl: bot.py exports these
+from jobfox.bot import notify_auto_applied, notify_match, notify_run_summary, send_deep_link_card  # forward decl: bot.py exports these
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ class UserPipelineResult:
     notified: int = 0
     auto_applied: int = 0
     auto_failed: int = 0
+    auto_applied_jobs: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -205,6 +206,9 @@ def run_for_user(user: db.User) -> UserPipelineResult:
                 apply_result = apply_mod.apply_to_job(user, job)
                 if apply_result.outcome in ("sent", "gmail_sent", "gmail_draft"):
                     result.auto_applied += 1
+                    result.auto_applied_jobs.append(
+                        f"{job.get('title') or 'Job'} — {job.get('company') or '?'}"
+                    )
                     db.log_run(user["id"], "auto_apply", "ok", f"job={job['id']}")
                     # It really left the user's mailbox: always tell them.
                     try:
@@ -251,6 +255,12 @@ def run_for_user(user: db.User) -> UserPipelineResult:
             except Exception as e:
                 result.errors.append(f"notify job={job['id']}: {e}")
                 db.log_run(user["id"], "notify", "error", f"job={job['id']} {e}"[:1000])
+
+    if result.auto_applied or result.notified or result.auto_failed:
+        try:
+            notify_run_summary(user, result)
+        except Exception as e:
+            result.errors.append(f"summary: {e}")
 
     log.info(
         "user %d: scored=%d notified=%d auto=%d auto_failed=%d errors=%d",

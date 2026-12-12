@@ -426,7 +426,37 @@ def _staffam_list_page(client: httpx.Client, page: int) -> list[RawJob]:
 # the apply relay ("<slug>@e.staff.am") and the job description live there
 # and never appear in the server-side HTML. Parsing the blob is the
 # difference between ~0% and ~100% email coverage on this source.
-_STAFFAM_HR_MAIL_RE = re.compile(r'"hr_mail"\s*:\s*"([^"\\]+)"')
+# The field was "hr_mail" until 2026-11, then became "hrMail" inside the
+# Next.js flight payload (a JS string literal, so its quotes are escaped).
+_STAFFAM_HR_MAIL_RE = re.compile(r'"(?:hr_mail|hrMail)"\s*:\s*"([^"\\]+)"')
+# Next.js streams page data as self.__next_f.push([1,"<escaped JSON>"]).
+_NEXT_FLIGHT_RE = re.compile(r'self\.__next_f\.push\(\[1,\s*"((?:[^"\\]|\\.)*)"\]\)')
+# "Apply on company website" jobs link out through staff.am with the
+# employer's own form in originUrl.
+_STAFFAM_ORIGIN_URL_RE = re.compile(r'add-cv-submits\?[^"\'<>]*?originUrl=([^&"\'<>]+)')
+
+
+def _next_flight_text(page_html: str) -> str:
+    """The decoded Next.js flight payload of a page, or "" if none."""
+    import json as _json
+
+    parts: list[str] = []
+    for m in _NEXT_FLIGHT_RE.finditer(page_html):
+        try:
+            parts.append(_json.loads(f'"{m.group(1)}"'))
+        except ValueError:
+            continue
+    return "".join(parts)
+
+
+def _staffam_external_apply_url(page_html: str) -> str | None:
+    """The employer's own application form for an "Apply on company
+    website" job, or None."""
+    m = _STAFFAM_ORIGIN_URL_RE.search(page_html.replace("&amp;", "&"))
+    if not m:
+        return None
+    url = unquote(m.group(1)).strip()
+    return url if url.startswith(("http://", "https://")) else None
 # First "description" in the blob is the main job's (relJobs come later).
 # `(?:[^"\\]|\\.)*` walks over escaped quotes inside the JSON string.
 _STAFFAM_DESCRIPTION_RE = re.compile(r'"description"\s*:\s*"((?:[^"\\]|\\.)*)"')
@@ -463,16 +493,28 @@ def _staffam_enrich(client: httpx.Client, job: RawJob) -> RawJob:
     description = box.get_text("\n", strip=True) if box else None
     # The CSS selectors above stopped matching when staff.am moved to a
     # JS-rendered page (2026-06); the JSON blob is now the primary path.
-    description = description or _staffam_json_description(r.text)
+    flight = _next_flight_text(r.text)
+    description = (
+        description
+        or _staffam_json_description(r.text)
+        or (_staffam_json_description(flight) if flight else None)
+    )
 
     email: str | None = None
-    m = _STAFFAM_HR_MAIL_RE.search(r.text)
+    m = _STAFFAM_HR_MAIL_RE.search(r.text) or (
+        _STAFFAM_HR_MAIL_RE.search(flight) if flight else None
+    )
     if m:
         candidate = m.group(1).strip().lower()
         if EMAIL_RE.fullmatch(candidate):
             email = candidate
     email = email or email_from_mailto(soup) or extract_email(description)
-    return {**job, "description": description, "recruiter_email": email}
+    out: RawJob = {**job, "description": description, "recruiter_email": email}
+    if not email:
+        external = _staffam_external_apply_url(r.text)
+        if external:
+            out["apply_url"] = external
+    return out
 
 
 # staff.am has ~1,000 open jobs (2026-12) spread over a few dozen pages. Past the last page it keeps
