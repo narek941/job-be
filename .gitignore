@@ -16,3 +16,6 @@ instance/
 .coverage
 htmlcov/
 node_modules/
+
+# Local per-user data (CVs, profiles). Never commit.
+data/
