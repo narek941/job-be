@@ -363,6 +363,12 @@ render.yaml → webservice on Render
   `X-Telegram-Bot-Api-Secret-Token` header.
 - The daily pipeline runs via **GitHub Actions** (or any cron) hitting
   `POST /cron` with `X-Pipeline-Secret`.
+- Interview reminders: `.github/workflows/interview-reminders.yml` hits
+  `POST /cron/reminders` (same secret) every 15 minutes. It sends the
+  day-before and hour-before Telegram reminders for the `interviews`
+  calendar; each reminder is marked before sending, so it fires once.
+  On Render's free plan these pings also keep the instance awake
+  (~744 h/month, just inside the 750 free hours for one service).
 
 ### Migrations
 

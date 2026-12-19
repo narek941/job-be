@@ -77,6 +77,7 @@ class User(TypedDict):
     tier: str  # free | pro | power
     stripe_customer_id: str | None
     reply_tracking: bool
+    timezone: str  # IANA zone, e.g. Asia/Yerevan
     # Gmail OAuth — set after the user runs /connect_gmail and grants the
     # `gmail.send` scope (older grants have `gmail.compose`). With these set,
     # Apply sends the application (CV attached) from the user's own Gmail
@@ -397,6 +398,35 @@ _MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE applies ADD COLUMN IF NOT EXISTS reply_prompted_at TIMESTAMPTZ;
         """,
     ),
+    (
+        10,
+        # Interview calendar (S5-1). One row per scheduled interview; filled
+        # by the bot (/when), the web calendar, or the reply classifier.
+        # `reminded_day_at` / `reminded_hour_at` make each reminder fire once.
+        # `users.timezone` is the IANA zone dates are typed and shown in.
+        """
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'Asia/Yerevan';
+
+        CREATE TABLE IF NOT EXISTS interviews (
+            id               SERIAL PRIMARY KEY,
+            user_id          INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            job_id           INT REFERENCES jobs(id) ON DELETE CASCADE,
+            scheduled_at     TIMESTAMPTZ NOT NULL,
+            title            TEXT,
+            notes            TEXT,
+            source           TEXT NOT NULL DEFAULT 'manual',
+            reminded_day_at  TIMESTAMPTZ,
+            reminded_hour_at TIMESTAMPTZ,
+            created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS interviews_user_time_idx
+            ON interviews (user_id, scheduled_at);
+        CREATE INDEX IF NOT EXISTS interviews_due_idx
+            ON interviews (scheduled_at)
+            WHERE reminded_day_at IS NULL OR reminded_hour_at IS NULL;
+        """,
+    ),
 ]
 
 
@@ -493,6 +523,7 @@ _USER_UPDATABLE = frozenset(
         "tier",
         "stripe_customer_id",
         "reply_tracking",
+        "timezone",
     }
 )
 
@@ -794,12 +825,19 @@ def export_user_data(user_id: int) -> dict[str, Any]:
         (user_id,),
         fetch="all",
     ) or []
+    interviews = query(
+        "SELECT id, job_id, scheduled_at, title, notes, source, created_at "
+        "FROM interviews WHERE user_id = %s ORDER BY id",
+        (user_id,),
+        fetch="all",
+    ) or []
     return {
         "exported_at": utcnow().isoformat(),
         "user": user,
         "jobs": [{k: _jsonable(v) for k, v in dict(r).items()} for r in jobs],
         "applies": [{k: _jsonable(v) for k, v in dict(r).items()} for r in applies],
         "events": [{k: _jsonable(v) for k, v in dict(r).items()} for r in events],
+        "interviews": [{k: _jsonable(v) for k, v in dict(r).items()} for r in interviews],
     }
 
 
@@ -877,6 +915,141 @@ def funnel_stats(user_id: int, *, days: int = 30) -> dict[str, int]:
     )
     assert row is not None
     return {k: int(v) for k, v in dict(row).items()}
+
+
+# ---------------------------------------------------------------------------
+# Interview calendar
+# ---------------------------------------------------------------------------
+
+_INTERVIEW_COLS = (
+    "i.id, i.job_id, i.scheduled_at, i.title, i.notes, i.source, i.created_at, "
+    "j.title AS job_title, j.company, j.url"
+)
+
+
+def _interview_row(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    for key in ("scheduled_at", "created_at"):
+        if out.get(key) is not None:
+            out[key] = out[key].isoformat()
+    return out
+
+
+def add_interview(
+    user_id: int,
+    scheduled_at: datetime,
+    *,
+    job_id: int | None = None,
+    title: str | None = None,
+    notes: str | None = None,
+    source: str = "manual",
+) -> dict[str, Any]:
+    """Insert an interview. job_id must belong to user_id (checked in SQL),
+    otherwise it is stored without a job."""
+    row = query(
+        """
+        INSERT INTO interviews (user_id, job_id, scheduled_at, title, notes, source)
+        VALUES (
+            %(uid)s,
+            (SELECT id FROM jobs WHERE id = %(jid)s AND user_id = %(uid)s),
+            %(at)s, %(title)s, %(notes)s, %(source)s
+        )
+        RETURNING id
+        """,
+        {"uid": user_id, "jid": job_id, "at": scheduled_at, "title": title,  # type: ignore[arg-type]
+         "notes": notes, "source": source},
+        fetch="one",
+    )
+    assert row is not None
+    got = get_interview(int(row["id"]), user_id)
+    assert got is not None
+    return got
+
+
+def get_interview(interview_id: int, user_id: int) -> dict[str, Any] | None:
+    row = query(
+        f"SELECT {_INTERVIEW_COLS} FROM interviews i LEFT JOIN jobs j ON j.id = i.job_id "
+        "WHERE i.id = %s AND i.user_id = %s",
+        (interview_id, user_id),
+        fetch="one",
+    )
+    return _interview_row(row) if row else None
+
+
+def list_interviews(
+    user_id: int, *, since: datetime | None = None, limit: int = 100
+) -> list[dict[str, Any]]:
+    """Interviews from `since` (default: all), soonest first."""
+    rows = query(
+        f"SELECT {_INTERVIEW_COLS} FROM interviews i LEFT JOIN jobs j ON j.id = i.job_id "
+        "WHERE i.user_id = %s AND (%s::timestamptz IS NULL OR i.scheduled_at >= %s) "
+        "ORDER BY i.scheduled_at LIMIT %s",
+        (user_id, since, since, limit),
+        fetch="all",
+    ) or []
+    return [_interview_row(r) for r in rows]
+
+
+def update_interview(interview_id: int, user_id: int, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"scheduled_at", "title", "notes"}
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"Cannot update fields: {sorted(bad)}")
+    if fields:
+        # A new time re-arms both reminders.
+        extra = ", reminded_day_at = NULL, reminded_hour_at = NULL" if "scheduled_at" in fields else ""
+        assignments = ", ".join(f"{k} = %s" for k in fields)
+        query(
+            f"UPDATE interviews SET {assignments}{extra} WHERE id = %s AND user_id = %s",
+            (*fields.values(), interview_id, user_id),
+        )
+    return get_interview(interview_id, user_id)
+
+
+def delete_interview(interview_id: int, user_id: int) -> bool:
+    row = query(
+        "DELETE FROM interviews WHERE id = %s AND user_id = %s RETURNING id",
+        (interview_id, user_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def list_due_reminders(now: datetime) -> list[dict[str, Any]]:
+    """Interviews needing a reminder now: `kind` is 'day' when the
+    interview is 2-25 h away and the day-before reminder hasn't fired,
+    'hour' when it is 0-75 min away and the hour-before one hasn't."""
+    rows = query(
+        f"""
+        SELECT {_INTERVIEW_COLS}, i.user_id, u.tg_chat_id, u.timezone,
+          CASE
+            WHEN i.scheduled_at <= %(now)s + INTERVAL '75 minutes'
+                 AND i.reminded_hour_at IS NULL THEN 'hour'
+            ELSE 'day'
+          END AS kind
+        FROM interviews i
+        JOIN users u ON u.id = i.user_id
+        LEFT JOIN jobs j ON j.id = i.job_id
+        WHERE i.scheduled_at > %(now)s
+          AND (
+            (i.scheduled_at <= %(now)s + INTERVAL '75 minutes' AND i.reminded_hour_at IS NULL)
+            OR (i.scheduled_at BETWEEN %(now)s + INTERVAL '2 hours' AND %(now)s + INTERVAL '25 hours'
+                AND i.reminded_day_at IS NULL)
+          )
+        ORDER BY i.scheduled_at
+        LIMIT 500
+        """,
+        {"now": now},  # type: ignore[arg-type]
+        fetch="all",
+    ) or []
+    return [_interview_row(r) for r in rows]
+
+
+def mark_reminded(interview_id: int, kind: str) -> None:
+    column = {"day": "reminded_day_at", "hour": "reminded_hour_at"}[kind]
+    # An hour-before reminder also covers the day-before one.
+    extra = ", reminded_day_at = COALESCE(reminded_day_at, NOW())" if kind == "hour" else ""
+    query(f"UPDATE interviews SET {column} = NOW(){extra} WHERE id = %s", (interview_id,))
 
 
 # ---------------------------------------------------------------------------

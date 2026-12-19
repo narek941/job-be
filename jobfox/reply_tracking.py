@@ -235,6 +235,16 @@ def _record_reply(user: db.User, ap: dict[str, Any], msg_id: str, text: str) -> 
                 "interview_datetime": classification.get("interview_datetime"),
             },
         )
+        if event_type == "interview" and classification.get("interview_datetime"):
+            try:
+                from jobfox import interviews
+
+                interviews.record_from_reply(
+                    user, ap["job_id"], classification.get("interview_datetime"),
+                    classification.get("summary"),
+                )
+            except Exception:
+                log.exception("auto calendar entry failed job=%d", ap["job_id"])
     analytics.track(
         user["id"], "reply_detected",
         {"type": classification["type"], "company": ap.get("company")},

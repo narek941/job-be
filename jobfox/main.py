@@ -308,6 +308,24 @@ def cron_replies(x_pipeline_secret: str | None = Header(default=None)) -> dict[s
             reply_tracking.send_reply_prompts()
         except Exception:
             log.exception("reply prompts failed")
+        try:
+            from jobfox import interviews
+
+            interviews.send_due_reminders()
+        except Exception:
+            log.exception("interview reminders failed")
 
     threading.Thread(target=_run, daemon=True).start()
     return {"status": "started"}
+
+
+@app.post("/cron/reminders")
+def cron_reminders(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]:
+    """Interview reminders (day before / hour before). Call every 15 min.
+    Runs inline: it is a single indexed query plus a few Telegram sends."""
+    expected = settings().pipeline_secret
+    if not expected or x_pipeline_secret != expected:
+        raise HTTPException(status_code=403, detail="invalid pipeline secret")
+    from jobfox import interviews
+
+    return {"status": "ok", "sent": interviews.send_due_reminders()}

@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import logging
 import time
+from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, UploadFile
@@ -142,6 +143,7 @@ def _public_user(user: db.User) -> dict[str, Any]:
         "cv_filename": user["cv_pdf_filename"],
         "gmail_connected": bool(user["gmail_refresh_token"]),
         "gmail_address": user["gmail_address"],
+        "timezone": user.get("timezone") or "Asia/Yerevan",
     }
 
 
@@ -228,6 +230,15 @@ def _norm_portfolio(v: Any) -> list[str]:
     return links[:10]
 
 
+def _norm_timezone(v: Any) -> str:
+    from jobfox import interviews
+
+    sv = str(v).strip()
+    if not interviews.is_valid_timezone(sv):
+        raise ValueError("expected an IANA zone like Asia/Yerevan")
+    return sv
+
+
 # NOTE: `tier` and `stripe_customer_id` are deliberately absent — billing
 # state is written only by the Stripe webhook / ops.
 _PATCHABLE: dict[str, Any] = {
@@ -246,6 +257,7 @@ _PATCHABLE: dict[str, Any] = {
     "salary_currency": lambda v: str(v).strip().upper()[:8] or "USD",
     "employment_type": _norm_employment_type,
     "portfolio_links": _norm_portfolio,
+    "timezone": lambda v: _norm_timezone(v),
 }
 
 
@@ -375,3 +387,91 @@ def get_job_events(
     """Per-job timeline — applied → replied → interview/offer/rejected."""
     user = _current_user(authorization)
     return db.list_job_events(job_id, user["id"])
+
+
+# ---------------------------------------------------------------------------
+# Interview calendar (S5-1)
+# ---------------------------------------------------------------------------
+
+def _interview_fields(body: dict[str, Any], *, partial: bool) -> dict[str, Any]:
+    from jobfox import interviews
+
+    allowed = {"scheduled_at", "title", "notes", "job_id"} if not partial else {"scheduled_at", "title", "notes"}
+    bad = set(body) - allowed
+    if bad:
+        raise HTTPException(status_code=400, detail=f"unknown fields: {sorted(bad)}")
+    out: dict[str, Any] = {}
+    if "scheduled_at" in body:
+        try:
+            out["scheduled_at"] = interviews.parse_iso(str(body["scheduled_at"]))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"bad scheduled_at: {e}")
+    elif not partial:
+        raise HTTPException(status_code=400, detail="scheduled_at is required")
+    for key, limit in (("title", 200), ("notes", 1000)):
+        if key in body:
+            value = body[key]
+            out[key] = (str(value).strip()[:limit] or None) if value is not None else None
+    if "job_id" in body and body["job_id"] is not None:
+        try:
+            out["job_id"] = int(body["job_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="job_id must be an integer")
+    return out
+
+
+@router.get("/interviews")
+def get_interviews(
+    upcoming: bool = True,
+    authorization: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    """Calendar entries, soonest first. `upcoming=false` includes past ones."""
+    user = _current_user(authorization)
+    since = db.utcnow() - timedelta(hours=2) if upcoming else None
+    return db.list_interviews(user["id"], since=since, limit=200)
+
+
+@router.post("/interviews", status_code=201)
+def create_interview(
+    body: dict[str, Any],
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(authorization)
+    fields = _interview_fields(body, partial=False)
+    job_id = fields.pop("job_id", None)
+    if job_id is not None:
+        job = db.get_job(job_id)
+        if job is None or job["user_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="job not found")
+    if not job_id and not fields.get("title"):
+        raise HTTPException(status_code=400, detail="give a job_id or a title")
+    iv = db.add_interview(user["id"], fields.pop("scheduled_at"), job_id=job_id, **fields)
+    if job_id is not None and job["status"] != "interview":
+        db.update_job(job_id, status="interview")
+        db.add_event(job_id, user["id"], "interview", {"scheduled_at": iv["scheduled_at"]})
+    analytics.track(user["id"], "interview_scheduled", {"surface": "web"})
+    return iv
+
+
+@router.patch("/interviews/{interview_id}")
+def patch_interview(
+    interview_id: int,
+    body: dict[str, Any],
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user = _current_user(authorization)
+    iv = db.update_interview(interview_id, user["id"], **_interview_fields(body, partial=True))
+    if iv is None:
+        raise HTTPException(status_code=404, detail="interview not found")
+    return iv
+
+
+@router.delete("/interviews/{interview_id}")
+def remove_interview(
+    interview_id: int,
+    authorization: str | None = Header(default=None),
+) -> dict[str, bool]:
+    user = _current_user(authorization)
+    if not db.delete_interview(interview_id, user["id"]):
+        raise HTTPException(status_code=404, detail="interview not found")
+    return {"deleted": True}
