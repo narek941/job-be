@@ -148,7 +148,7 @@ the funnel fill automatically.
 | S3-1 | ~~Reply tracking: `gmail.readonly` opt-in, hourly poller, thread-match vs `applies` → `replied` + notification~~ ✅ 2026-06-12 | 4 d | `jobfox/reply_tracking.py`; migration 7; `POST /cron/replies` (hourly — **schedule it in GitHub Actions/cron-job.org**) + post-pipeline sweep; per-recipient Gmail search; pre-readonly grants get a one-time /connect_gmail nudge. **Needs live verification once a real reply arrives** |
 | S3-2 | ~~AI reply classification → interview/offer/rejection events **+ interview date extraction**~~ ✅ 2026-06-12 | 2 d | Flash classify → status + auto event with summary + `interview_datetime` in payload (feeds S5-1 calendar); detection survives classifier failure |
 | S3-3 | ~~Dashboard v2: full funnel viz, per-job timeline~~ ✅ 2026-06-12 (shareable funnel-card image deferred to S4 launch prep) | 2 d | Replies card + reply rate on web + /stats; click any job row → event timeline with auto badges |
-| S3-4 | Notification settings + daily email digest (TG-ban hedge) | 1 d | opt-in digest ships |
+| S3-4 | ~~Notification settings + daily email digest (TG-ban hedge)~~ ✅ 2026-12-19 | 1 d | migration 11 (`users.email_digest`, `digest_sent_at`); opt-in via `/digest on` or the Account toggle; 09:00 local, at most once a day, new matches + interviews in the next 2 days; sent from JobFox SMTP, else the user's own Gmail; driven by `/cron/reminders` |
 
 ### Sprint 4 (Wk 7–8) — "v1.0 public launch" → M3
 

@@ -14,6 +14,7 @@ The bot is the *only* user interface. State machine is small:
   /when <job#> <date> <time>   put an interview in the calendar (reminders)
   /interviews                  upcoming interviews
   /timezone Asia/Yerevan       zone used for interview dates
+  /digest on|off               daily email digest (matches + interviews)
   /run                         run the pipeline now (debug)
 
 Plus inline-button callbacks attached to each match notification:
@@ -268,7 +269,8 @@ _HELP = (
     "  `/run`  run the pipeline now\n"
     "  `/when 42 24.12 15:00`  add an interview for job #42 (reminders the day\n"
     "   before and an hour before)\n"
-    "  `/interviews`  upcoming interviews / `/timezone Europe/Moscow`\n\n"
+    "  `/interviews`  upcoming interviews / `/timezone Europe/Moscow`\n"
+    "  `/digest on`  daily email with new matches and interviews\n\n"
     "After you apply, tap 🎤 Interview / ❌ Rejected / 🎉 Offer on the "
     "job card to track how it went.\n"
 )
@@ -835,6 +837,31 @@ def _cmd_timezone(user: db.User, rest: str) -> None:
     telegram_api.send_message(user["tg_chat_id"], f"🌍 Timezone set to `{name}`.", parse_mode="Markdown")
 
 
+def _cmd_digest(user: db.User, rest: str) -> None:
+    arg = rest.strip().lower()
+    to = (user.get("email") or "").strip() or user.get("gmail_address")
+    if arg in ("", "status"):
+        shown = (to or "").replace("_", "\\_")
+        state = "on" if user.get("email_digest") else "off"
+        telegram_api.send_message(
+            user["tg_chat_id"],
+            f"📬 Daily email digest is *{state}*"
+            + (f" (sent to {shown})" if to else "")
+            + ".\nEvery morning at 9:00 your time: new matches and upcoming interviews.\n"
+            "Turn it on or off with `/digest on` / `/digest off`.",
+            parse_mode="Markdown",
+        )
+        return
+    if arg not in ("on", "off"):
+        raise CommandError("Use `/digest on` or `/digest off`.")
+    if arg == "on" and not to:
+        raise CommandError("Set your email first: `/email you@example.com`.")
+    db.update_user(user["id"], email_digest=(arg == "on"))
+    msg = (f"📬 Digest on. First one tomorrow morning, to {to}." if arg == "on"
+           else "📭 Digest off.")
+    telegram_api.send_message(user["tg_chat_id"], msg)
+
+
 _COMMANDS = {
     "/start": _cmd_start,
     "/help": _cmd_start,
@@ -859,6 +886,7 @@ _COMMANDS = {
     "/when": _cmd_when,
     "/interviews": _cmd_interviews,
     "/timezone": _cmd_timezone,
+    "/digest": _cmd_digest,
     "/run": _cmd_run,
     "/connect_gmail": _cmd_connect_gmail,
     "/disconnect_gmail": _cmd_disconnect_gmail,

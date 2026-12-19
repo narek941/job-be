@@ -78,6 +78,8 @@ class User(TypedDict):
     stripe_customer_id: str | None
     reply_tracking: bool
     timezone: str  # IANA zone, e.g. Asia/Yerevan
+    email_digest: bool  # opt-in daily email digest (S3-4)
+    digest_sent_at: datetime | None
     # Gmail OAuth — set after the user runs /connect_gmail and grants the
     # `gmail.send` scope (older grants have `gmail.compose`). With these set,
     # Apply sends the application (CV attached) from the user's own Gmail
@@ -427,6 +429,16 @@ _MIGRATIONS: list[tuple[int, str]] = [
             WHERE reminded_day_at IS NULL OR reminded_hour_at IS NULL;
         """,
     ),
+    (
+        11,
+        # Daily email digest (S3-4), opt-in. A hedge for users who lose the
+        # Telegram channel: new matches + upcoming interviews, once a day.
+        # `digest_sent_at` makes it fire at most once per local day.
+        """
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_digest BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
+        """,
+    ),
 ]
 
 
@@ -524,6 +536,7 @@ _USER_UPDATABLE = frozenset(
         "stripe_customer_id",
         "reply_tracking",
         "timezone",
+        "email_digest",
     }
 )
 
@@ -1050,6 +1063,40 @@ def mark_reminded(interview_id: int, kind: str) -> None:
     # An hour-before reminder also covers the day-before one.
     extra = ", reminded_day_at = COALESCE(reminded_day_at, NOW())" if kind == "hour" else ""
     query(f"UPDATE interviews SET {column} = NOW(){extra} WHERE id = %s", (interview_id,))
+
+
+# ---------------------------------------------------------------------------
+# Email digest (S3-4)
+# ---------------------------------------------------------------------------
+
+
+def list_digest_users() -> list[User]:
+    """Opted-in, active users with somewhere to send the digest. The caller
+    decides per user whether it is time (local morning, not sent today)."""
+    rows = query(
+        "SELECT * FROM users WHERE email_digest AND NOT paused "
+        "AND COALESCE(NULLIF(email, ''), gmail_address) IS NOT NULL "
+        "ORDER BY id LIMIT 5000",
+        fetch="all",
+    ) or []
+    return [_row_to_user(dict(r)) for r in rows]
+
+
+def digest_jobs(user_id: int, since: datetime, min_score: int, limit: int = 15) -> list[Job]:
+    """Matches found since the last digest, best first."""
+    rows = query(
+        "SELECT * FROM jobs WHERE user_id = %s AND discovered_at > %s "
+        "AND COALESCE(score, 0) >= %s "
+        "AND status NOT IN ('skipped', 'muted', 'failed') "
+        "ORDER BY score DESC NULLS LAST, discovered_at DESC LIMIT %s",
+        (user_id, since, min_score, limit),
+        fetch="all",
+    ) or []
+    return [Job(**dict(r)) for r in rows]  # type: ignore[typeddict-item]
+
+
+def mark_digest_sent(user_id: int, when: datetime) -> None:
+    query("UPDATE users SET digest_sent_at = %s WHERE id = %s", (when, user_id))
 
 
 # ---------------------------------------------------------------------------

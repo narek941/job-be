@@ -367,6 +367,11 @@ render.yaml → webservice on Render
   `POST /cron/reminders` (same secret) every 15 minutes. It sends the
   day-before and hour-before Telegram reminders for the `interviews`
   calendar; each reminder is marked before sending, so it fires once.
+  The same call sends the opt-in **daily email digest** (`jobfox/digest.py`)
+  once the user's local clock passes 09:00. It goes out from the JobFox
+  SMTP account (`GMAIL_ADDRESS` + `GMAIL_APP_PASSWORD`) or, if that is not
+  set, from the user's own connected Gmail to itself. Set `WEB_URL` to the
+  job-fe origin so the email links to the dashboard and the off switch.
   On Render's free plan these pings also keep the instance awake
   (~744 h/month, just inside the 750 free hours for one service).
 
