@@ -442,6 +442,9 @@ _MIGRATIONS: list[tuple[int, str]] = [
 ]
 
 
+_MIGRATION_LOCK_ID = 7_431_905  # arbitrary, constant across deploys
+
+
 def run_migrations() -> None:
     """Apply any unapplied migrations from `_MIGRATIONS`. Safe to call repeatedly."""
     with transaction() as cur:
@@ -456,8 +459,16 @@ def run_migrations() -> None:
     for version, sql in _MIGRATIONS:
         if version in applied:
             continue
-        log.info("Applying migration %d", version)
+        # Render starts several instances at once on deploy. The advisory
+        # lock makes them take turns; whoever comes second sees the version
+        # already recorded and skips it instead of crashing on the
+        # schema_migrations primary key.
         with transaction() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_ID,))
+            cur.execute("SELECT 1 FROM schema_migrations WHERE version = %s", (version,))
+            if cur.fetchone():
+                continue
+            log.info("Applying migration %d", version)
             cur.execute(sql)
             cur.execute(
                 "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
