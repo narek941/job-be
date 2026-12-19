@@ -146,6 +146,7 @@ def _public_user(user: db.User) -> dict[str, Any]:
         "gmail_connected": bool(user["gmail_refresh_token"]),
         "gmail_address": user["gmail_address"],
         "timezone": user.get("timezone") or "Asia/Yerevan",
+        "email_digest": bool(user.get("email_digest")),
     }
 
 
@@ -260,6 +261,7 @@ _PATCHABLE: dict[str, Any] = {
     "employment_type": _norm_employment_type,
     "portfolio_links": _norm_portfolio,
     "timezone": lambda v: _norm_timezone(v),
+    "email_digest": bool,
 }
 
 

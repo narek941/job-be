@@ -327,11 +327,20 @@ def cron_replies(x_pipeline_secret: str | None = Header(default=None)) -> dict[s
 
 @app.post("/cron/reminders")
 def cron_reminders(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]:
-    """Interview reminders (day before / hour before). Call every 15 min.
-    Runs inline: it is a single indexed query plus a few Telegram sends."""
+    """Interview reminders (day before / hour before) and the morning email
+    digest. Call every 15 min. Reminders run inline: one indexed query plus
+    a few Telegram sends."""
     expected = settings().pipeline_secret
     if not expected or not hmac.compare_digest(x_pipeline_secret or "", expected):
         raise HTTPException(status_code=403, detail="invalid pipeline secret")
-    from jobfox import interviews
+    from jobfox import digest, interviews
 
+    def _digests() -> None:
+        try:
+            digest.send_due_digests()
+        except Exception:
+            log.exception("email digests failed")
+
+    # Digests go over SMTP and can be slow, so they run in the background.
+    threading.Thread(target=_digests, daemon=True).start()
     return {"status": "ok", "sent": interviews.send_due_reminders()}
