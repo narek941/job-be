@@ -4,7 +4,7 @@ Auth is the Telegram Login Widget: the widget hands the browser a payload
 signed by Telegram; we verify the HMAC exactly per
 https://core.telegram.org/widgets/login#checking-authorization and mint a
 session token. The token reuses the signed `{id}.{ts}.{hmac}` scheme from
-gmail_api's OAuth state (HMAC-SHA256 with pipeline_secret, distinct
+gmail_api's OAuth state (HMAC-SHA256 with SESSION_SECRET, distinct
 context prefix so the two token kinds can't be swapped), with a 30-day TTL
 instead of 10 minutes. No JWT lib needed.
 
@@ -21,9 +21,10 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
 
 from jobfox import analytics, db
+from jobfox.ratelimit import limit
 from jobfox.config import settings
 from jobfox.discovery import DEFAULT_TELEGRAM_CHANNELS, _tg_username
 
@@ -40,7 +41,8 @@ _LOGIN_MAX_AGE_SECONDS = 24 * 3600  # reject stale widget payloads (replay)
 # ---------------------------------------------------------------------------
 
 def _sign(payload: str) -> str:
-    key = settings().pipeline_secret.encode()
+    s = settings()
+    key = (s.session_secret or s.pipeline_secret).encode()
     return hmac.new(key, f"websession:{payload}".encode(), hashlib.sha256).hexdigest()
 
 
@@ -166,7 +168,7 @@ def _public_job(job: db.Job) -> dict[str, Any]:
 # Routes
 # ---------------------------------------------------------------------------
 
-@router.post("/auth/telegram")
+@router.post("/auth/telegram", dependencies=[Depends(limit("auth", 10, 60))])
 def auth_telegram(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         tg_id = verify_telegram_login(payload)
@@ -296,7 +298,10 @@ def patch_me(
     return _public_user(fresh)
 
 
-@router.post("/me/cv")
+_CV_MAX_BYTES = 10 * 1024 * 1024
+
+
+@router.post("/me/cv", dependencies=[Depends(limit("cv", 5, 3600))])
 async def upload_cv(
     file: UploadFile,
     authorization: str | None = Header(default=None),
@@ -308,8 +313,9 @@ async def upload_cv(
     user = _current_user(authorization)
     if file.content_type not in ("application/pdf", "application/octet-stream"):
         raise HTTPException(status_code=400, detail="upload a PDF")
-    pdf_bytes = await file.read()
-    if len(pdf_bytes) > 10 * 1024 * 1024:
+    # Read at most one byte past the cap so a huge upload can't fill memory.
+    pdf_bytes = await file.read(_CV_MAX_BYTES + 1)
+    if len(pdf_bytes) > _CV_MAX_BYTES:
         raise HTTPException(status_code=400, detail="PDF too large (max 10 MB)")
 
     text = match.extract_cv_text(pdf_bytes)

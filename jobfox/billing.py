@@ -19,10 +19,11 @@ import time
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from jobfox import analytics, db
 from jobfox import config
+from jobfox.ratelimit import limit
 
 log = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def verify_stripe_signature(payload: bytes, sig_header: str, secret: str) -> boo
 # Routes (auth via the same session tokens as the rest of /api)
 # ---------------------------------------------------------------------------
 
-@router.post("/checkout")
+@router.post("/checkout", dependencies=[Depends(limit("checkout", 10, 3600))])
 def create_checkout(
     body: dict[str, Any],
     authorization: str | None = Header(default=None),

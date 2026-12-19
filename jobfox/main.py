@@ -12,6 +12,7 @@ Everything user-facing happens via the Telegram bot in `bot.py`.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -57,7 +58,12 @@ async def lifespan(app: FastAPI):
     logging.getLogger("httpx").setLevel(logging.WARNING)
     # Validate config and run migrations up front so a misconfigured deploy
     # fails fast instead of at first request.
-    _ = settings()
+    cfg = settings()
+    if not cfg.session_secret:
+        log.warning(
+            "SESSION_SECRET is not set; web sessions are signed with PIPELINE_SECRET. "
+            "Set a separate SESSION_SECRET (this logs everyone out once)."
+        )
     analytics.init_sentry()
     db.run_migrations()
     threading.Thread(target=_check_webhook, daemon=True).start()
@@ -268,7 +274,7 @@ def cron(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]
     returns immediately — GitHub Actions doesn't need to hold the connection
     open for minutes."""
     expected = settings().pipeline_secret
-    if not expected or x_pipeline_secret != expected:
+    if not expected or not hmac.compare_digest(x_pipeline_secret or "", expected):
         raise HTTPException(status_code=403, detail="invalid pipeline secret")
 
     def _run() -> None:
@@ -296,7 +302,7 @@ def cron(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]
 def cron_replies(x_pipeline_secret: str | None = Header(default=None)) -> dict[str, Any]:
     """Hourly reply-tracking trigger (same shared secret as /cron)."""
     expected = settings().pipeline_secret
-    if not expected or x_pipeline_secret != expected:
+    if not expected or not hmac.compare_digest(x_pipeline_secret or "", expected):
         raise HTTPException(status_code=403, detail="invalid pipeline secret")
 
     def _run() -> None:

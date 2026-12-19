@@ -15,3 +15,7 @@ instance/
 .pytest_cache/
 .coverage
 htmlcov/
+node_modules/
+
+# Local per-user data (CVs, profiles). Never commit.
+data/
