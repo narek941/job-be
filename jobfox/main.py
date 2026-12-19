@@ -330,7 +330,7 @@ def cron_reminders(x_pipeline_secret: str | None = Header(default=None)) -> dict
     """Interview reminders (day before / hour before). Call every 15 min.
     Runs inline: it is a single indexed query plus a few Telegram sends."""
     expected = settings().pipeline_secret
-    if not expected or x_pipeline_secret != expected:
+    if not expected or not hmac.compare_digest(x_pipeline_secret or "", expected):
         raise HTTPException(status_code=403, detail="invalid pipeline secret")
     from jobfox import interviews
 
