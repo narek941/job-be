@@ -163,7 +163,7 @@ the funnel fill automatically.
 
 | ID | Task | Size | Acceptance |
 |---|---|---|---|
-| S5-1 | **Calendar**: interview dates (auto from S3-2 + manual entry), web calendar view, TG reminders day-before/hour-before | 2.5 d | upcoming interviews visible + reminded |
+| S5-1 | ~~**Calendar**: interview dates (auto from S3-2 + manual entry), web calendar view, TG reminders day-before/hour-before~~ ✅ 2026-12-19 | 2.5 d | migration 10 (`interviews`, `users.timezone`); `/when` `/interviews` `/timezone` bot commands; `/api/interviews` CRUD + `/calendar` page in job-fe; `POST /cron/reminders` every 15 min (`.github/workflows/interview-reminders.yml`); reply classifier fills dates automatically |
 | S5-2 | **Expected questions** per job: Flash generation cached per job, role-family templates | 1.5 d | Pro user gets question list on interview status |
 | S5-3 | **Market salary** per match: cached per (role, region); source = levels-style datasets + LLM synthesis, labeled as estimate | 1.5 d | salary band on each match card |
 | S5-4 | **Company intel** card: site scrape + LinkedIn company page basics, cached per company | 2 d | company card on job page |

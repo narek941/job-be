@@ -11,6 +11,9 @@ The bot is the *only* user interface. State machine is small:
   /pause | /resume             pause/resume the daily pipeline
   /me                          show current settings
   /stats [days]                application funnel (found/applied/interview/offer)
+  /when <job#> <date> <time>   put an interview in the calendar (reminders)
+  /interviews                  upcoming interviews
+  /timezone Asia/Yerevan       zone used for interview dates
   /run                         run the pipeline now (debug)
 
 Plus inline-button callbacks attached to each match notification:
@@ -30,7 +33,7 @@ from typing import Any
 
 from jobfox import analytics
 from jobfox import apply as apply_mod
-from jobfox import db, discovery, gmail_api, telegram_api
+from jobfox import db, discovery, gmail_api, interviews, telegram_api
 
 log = logging.getLogger(__name__)
 
@@ -131,7 +134,7 @@ def _match_message(job: db.Job) -> str:
     return (
         f"*{title}*\n"
         f"🏢 {company}  ·  📍 {location}  ·  📡 {source}\n"
-        f"⭐ Fit: *{score}/10*\n"
+        f"⭐ Fit: *{score}/10*  ·  #{job['id']}\n"
         f"_{reason}_\n"
         f"{salary_line}"
         f"{email_line}\n"
@@ -262,7 +265,10 @@ _HELP = (
     "  `/me`  show settings\n"
     "  `/delete_me`  delete your account and all data\n"
     "  `/stats`  your application funnel (or `/stats 7` for a week)\n"
-    "  `/run`  run the pipeline now\n\n"
+    "  `/run`  run the pipeline now\n"
+    "  `/when 42 24.12 15:00`  add an interview for job #42 (reminders the day\n"
+    "   before and an hour before)\n"
+    "  `/interviews`  upcoming interviews / `/timezone Europe/Moscow`\n\n"
     "After you apply, tap 🎤 Interview / ❌ Rejected / 🎉 Offer on the "
     "job card to track how it went.\n"
 )
@@ -758,6 +764,77 @@ def _cmd_run(user: db.User, _rest: str) -> None:
     telegram_api.send_message(user["tg_chat_id"], summary)
 
 
+def _cmd_when(user: db.User, rest: str) -> None:
+    usage = (
+        "Usage: `/when <job#> <date> <time> [notes]`\n"
+        "e.g. `/when 42 24.12 15:00 Zoom with the CTO` — dates as 2026-12-24, "
+        "24.12 or tomorrow, in your zone "
+        f"({user.get('timezone') or interviews.DEFAULT_TZ}, change with /timezone)."
+    )
+    parts = rest.split(maxsplit=3)
+    if len(parts) < 3:
+        raise CommandError(usage)
+    job_ref, date_str, time_str = parts[0].lstrip("#"), parts[1], parts[2]
+    notes = parts[3].strip()[:500] if len(parts) > 3 else None
+    try:
+        job_id = int(job_ref)
+    except ValueError:
+        raise CommandError(usage)
+    job = db.get_job(job_id)
+    if job is None or job["user_id"] != user["id"]:
+        raise CommandError(f"No job #{job_id} in your list. The number is shown as #N on each job card.")
+    try:
+        when = interviews.parse_local(date_str, time_str, user.get("timezone"))
+    except ValueError as e:
+        raise CommandError(f"{e}.\n\n{usage}")
+    if when < db.utcnow():
+        raise CommandError("That time is in the past.")
+    iv = db.add_interview(user["id"], when, job_id=job_id, notes=notes)
+    if job["status"] != "interview":
+        db.update_job(job_id, status="interview")
+        db.add_event(job_id, user["id"], "interview", {"scheduled_at": iv["scheduled_at"]})
+    analytics.track(user["id"], "interview_scheduled", {"surface": "telegram"})
+    telegram_api.send_message(
+        user["tg_chat_id"],
+        f"📅 Saved: {interviews.describe(iv)}\n"
+        f"🕒 {interviews.format_local(iv['scheduled_at'], user.get('timezone'))}\n\n"
+        "I'll remind you the day before and an hour before.",
+        parse_mode="Markdown",
+    )
+
+
+def _cmd_interviews(user: db.User, _rest: str) -> None:
+    upcoming = db.list_interviews(user["id"], since=db.utcnow(), limit=20)
+    if not upcoming:
+        telegram_api.send_message(
+            user["tg_chat_id"],
+            "No upcoming interviews. Add one with `/when <job#> <date> <time>`.",
+            parse_mode="Markdown",
+        )
+        return
+    tz = user.get("timezone")
+    lines = ["📅 *Upcoming interviews*", ""]
+    for iv in upcoming:
+        lines.append(f"• {interviews.format_local(iv['scheduled_at'], tz)} — {interviews.describe(iv)}")
+    telegram_api.send_message(user["tg_chat_id"], "\n".join(lines), parse_mode="Markdown")
+
+
+def _cmd_timezone(user: db.User, rest: str) -> None:
+    name = rest.strip()
+    if not name:
+        telegram_api.send_message(
+            user["tg_chat_id"],
+            f"Your timezone: `{user.get('timezone') or interviews.DEFAULT_TZ}`.\n"
+            "Change it with e.g. `/timezone Europe/Moscow`.",
+            parse_mode="Markdown",
+        )
+        return
+    if not interviews.is_valid_timezone(name):
+        raise CommandError("Unknown timezone. Use a name like Asia/Yerevan, Europe/Moscow or UTC.")
+    db.update_user(user["id"], timezone=name)
+    telegram_api.send_message(user["tg_chat_id"], f"🌍 Timezone set to `{name}`.", parse_mode="Markdown")
+
+
 _COMMANDS = {
     "/start": _cmd_start,
     "/help": _cmd_start,
@@ -779,6 +856,9 @@ _COMMANDS = {
     "/resume": _cmd_resume,
     "/me": _cmd_me,
     "/stats": _cmd_stats,
+    "/when": _cmd_when,
+    "/interviews": _cmd_interviews,
+    "/timezone": _cmd_timezone,
     "/run": _cmd_run,
     "/connect_gmail": _cmd_connect_gmail,
     "/disconnect_gmail": _cmd_disconnect_gmail,
@@ -1123,6 +1203,13 @@ def _cb_outcome(user: db.User, job: db.Job, cb: IncomingCallback) -> None:
     db.add_event(job["id"], user["id"], outcome)  # type: ignore[arg-type]
     analytics.track(user["id"], "outcome_marked", {"outcome": outcome})
     telegram_api.answer_callback(cb.callback_id, headline)
+    if outcome == "interview":
+        telegram_api.send_message(
+            cb.chat_id,
+            "📅 When is it? Send it like this and I'll remind you the day before "
+            f"and an hour before:\n`/when {job['id']} 24.12 15:00`",
+            parse_mode="Markdown",
+        )
     # Keep the other outcome buttons — an interview can still become an
     # offer or a rejection later.
     remaining = [

@@ -1,0 +1,25 @@
+name: Interview reminders
+
+on:
+  schedule:
+    # Every 15 minutes: day-before and hour-before Telegram reminders.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Send due reminders
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.PIPELINE_SECRET }}" ]; then
+            echo "PIPELINE_SECRET is empty"; exit 1
+          fi
+          # A sleeping free Render instance can take a minute to wake;
+          # --retry covers that.
+          curl -sS -f -L --retry 12 --retry-all-errors --retry-delay 10 --max-time 60 \
+            -X POST -H "X-Pipeline-Secret: ${{ secrets.PIPELINE_SECRET }}" \
+            "${{ vars.RENDER_URL }}/cron/reminders"
