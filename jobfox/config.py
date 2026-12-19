@@ -74,6 +74,10 @@ class Settings:
     stripe_price_power: str = ""
     # Fernet key for refresh-token encryption at rest (empty = plaintext dev mode).
     token_encryption_key: str = ""
+    # Signs web session tokens. Kept separate from pipeline_secret so leaking
+    # the cron secret can't mint logins (and rotating one doesn't touch the
+    # other). Empty = fall back to pipeline_secret (warned at startup).
+    session_secret: str = ""
 
     @property
     def smtp_configured(self) -> bool:
@@ -112,6 +116,7 @@ class Settings:
             stripe_price_pro=_env("STRIPE_PRICE_PRO", ""),
             stripe_price_power=_env("STRIPE_PRICE_POWER", ""),
             token_encryption_key=_env("TOKEN_ENCRYPTION_KEY", ""),
+            session_secret=_env("SESSION_SECRET", ""),
         )
 
     @property

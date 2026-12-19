@@ -148,3 +148,16 @@ def test_patch_profile_v2_normalizers() -> None:
     # Billing state must not be user-writable.
     assert "tier" not in web_api._PATCHABLE
     assert "stripe_customer_id" not in web_api._PATCHABLE
+
+
+def test_session_secret_is_used_when_set(fake_settings, monkeypatch) -> None:
+    import dataclasses
+
+    token = web_api.make_session_token(7)
+    s2 = dataclasses.replace(fake_settings, session_secret="separate-session-secret")
+    monkeypatch.setattr(web_api, "settings", lambda: s2)
+    # Tokens signed with the pipeline secret stop working once SESSION_SECRET is set.
+    with pytest.raises(ValueError):
+        web_api.parse_session_token(token)
+    fresh = web_api.make_session_token(7)
+    assert web_api.parse_session_token(fresh) == 7
